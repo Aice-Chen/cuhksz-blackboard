@@ -1,0 +1,10 @@
+{
+  "name": "bb-content-local",
+  "interface": { "displayName": "BB Content Local" },
+  "plugins": [{
+    "name": "cuhksz-blackboard",
+    "source": { "source": "local", "path": "./plugins/cuhksz-blackboard" },
+    "policy": { "installation": "AVAILABLE", "authentication": "ON_USE" },
+    "category": "Productivity"
+  }]
+}

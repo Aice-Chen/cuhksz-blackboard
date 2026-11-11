@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "blackboard": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/dist/main.mjs", "mcp"],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}

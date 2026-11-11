@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "cuhksz-blackboard",
+  "version": "0.1.8",
+  "description": "Read CUHKSZ Blackboard courses, Content, announcements, To Do and assignments; incrementally download course materials locally.",
+  "author": { "name": "Local user" },
+  "extensions": { "com.openai": { "interface": {
+    "displayName": "CUHKSZ Blackboard",
+    "shortDescription": "读取课程信息、作业与公告，增量下载课件",
+    "longDescription": "发现课程入口，读取 Content 全文、公告、原生 To Do 与作业详情，增量下载课件。登录跨聊天复用，查询按需进行。",
+    "developerName": "Local user",
+    "category": "Productivity",
+    "defaultPrompt": "列出我的 Blackboard 课程和可读取的信息入口。"
+  } } }
+}

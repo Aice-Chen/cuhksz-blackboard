@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Blackboard 账户连接</title>
+  <style>
+    :root { color-scheme: light dark; font-family: var(--font-sans, system-ui, "Microsoft YaHei", sans-serif); color: var(--color-text-primary, #17202a); background: var(--color-background-primary, #fff); --muted: var(--color-text-secondary, #636d78); --line: var(--color-border-primary, #e0e4e9); --surface: var(--color-background-secondary, #f5f7fa); }
+    :root[data-theme="dark"] { --muted: var(--color-text-secondary, #aab3bf); --line: var(--color-border-primary, #343b45); --surface: var(--color-background-secondary, #252b33); color: var(--color-text-primary, #eef1f5); background: var(--color-background-primary, #191d23); }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: calc(28px + var(--safe-top, 0px)) calc(24px + var(--safe-right, 0px)) calc(28px + var(--safe-bottom, 0px)) calc(24px + var(--safe-left, 0px)); }
+    main { max-width: 640px; margin: 0 auto; }
+    header { display: flex; gap: 14px; align-items: center; margin-bottom: 28px; }
+    .mark { width: 46px; height: 46px; flex: 0 0 auto; border-radius: 13px; display: grid; place-items: center; background: #1d4ed8; color: white; font-size: 20px; font-weight: 700; }
+    h1 { margin: 0 0 4px; font-size: 23px; font-weight: 650; letter-spacing: -.5px; }
+    .sub { margin: 0; color: var(--muted); font-size: 13px; }
+    section { padding: 24px; border: 1px solid var(--line); border-radius: 16px; }
+    .status-row { display: flex; align-items: center; gap: 9px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #929ba7; flex: 0 0 auto; }
+    [data-state="connected"] .dot { background: #16a36b; }
+    [data-state="waiting"] .dot, [data-state="opening"] .dot { background: #4d82e8; }
+    [data-state="expired"] .dot, [data-state="failed"] .dot, [data-state="unavailable"] .dot { background: #d58b25; }
+    h2 { font-size: 17px; font-weight: 600; margin: 0; }
+    #message { color: var(--muted); font-size: 14px; line-height: 1.7; margin: 14px 0 22px; min-height: 48px; }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    button { padding: 10px 16px; border-radius: 9px; border: 1px solid var(--line); background: transparent; color: inherit; font: inherit; font-size: 14px; cursor: pointer; }
+    button.primary { background: #1d4ed8; border-color: #1d4ed8; color: white; }
+    button:disabled { opacity: .55; cursor: default; }
+    button:focus-visible { outline: 3px solid #80a5fa; outline-offset: 3px; }
+    dl { margin: 24px 0 0; border-top: 1px solid var(--line); padding-top: 17px; font-size: 13px; }
+    dl div { display: flex; justify-content: space-between; gap: 16px; margin: 9px 0; }
+    dt { color: var(--muted); flex-shrink: 0; } dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+    .note { background: var(--surface); border-radius: 12px; margin-top: 18px; padding: 16px 18px; font-size: 13px; line-height: 1.75; color: var(--muted); }
+    .note strong { color: inherit; font-weight: 600; }
+    #error { color: #b45309; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+    @media (max-width: 420px) { body { padding-left: 16px; padding-right: 16px; } section { padding: 18px; } h1 { font-size: 21px; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header><div class="mark" aria-hidden="true">Bb</div><div><h1>Blackboard 账户连接</h1><p class="sub">香港中文大学（深圳）</p></div></header>
+    <section id="card" data-state="checking" aria-label="账户状态">
+      <div role="status" aria-live="polite"><div class="status-row"><span class="dot"></span><h2 id="status">正在检查连接</h2></div><p id="message">正在读取本机保存的登录状态。</p></div>
+      <div class="actions"><button id="connect" class="primary" disabled>连接账户</button><button id="refresh" disabled>刷新状态</button></div>
+      <p id="error" role="alert" hidden></p>
+      <dl><div><dt>学校站点</dt><dd id="site">bb.cuhk.edu.cn</dd></div><div><dt>会话保存时间</dt><dd id="saved">尚未保存</dd></div><div><dt>复用范围</dt><dd>本机所有聊天与命令行</dd></div></dl>
+    </section>
+    <aside class="note"><strong>连接一次，跨聊天复用。</strong><br>BB 会话过期时自动尝试恢复。学校要求密码或身份验证时，再点击连接完成认证；成功后自动保存并关闭窗口。</aside>
+  </main>
+  <script type="module">/* APP_SCRIPT */</script>
+</body>
+</html>
