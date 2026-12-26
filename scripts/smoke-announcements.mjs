@@ -8,7 +8,7 @@ await client.connect(new StdioClientTransport({ command: process.execPath, args:
 async function call(name, args) {
   const result = await client.callTool({ name, arguments: args });
   assert.ok(!result.isError, JSON.stringify(result.content));
-  return result.structuredContent;
+  return result.structuredContent ?? JSON.parse(result.content.find(c => c.type === 'text').text);
 }
 try {
   const tools = (await client.listTools()).tools;

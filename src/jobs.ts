@@ -1,11 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { Blackboard, findCourse } from './blackboard.js';
+import { Blackboard, cachedCatalog, cachedCourses, findCourse } from './blackboard.js';
+import { matchCourses } from './api.js';
 import { bootId, getDataDir, isOwnerAlive, lock, readJson, writeJson } from './store.js';
 import { courseDirectory, downloadOne, ensureDirectory, selectedResources } from './download.js';
 import { launchWorker } from './processes.js';
-import { LoginRequired, type Job } from './types.js';
+import { LoginRequired, type Catalog, type Course, type Job } from './types.js';
 import { forEachConcurrent, withSerial } from './concurrency.js';
 import { errorMessage } from './errors.js';
 
@@ -280,6 +281,84 @@ async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export const CATALOG_REUSE_MAX_AGE_MS = 5 * 60 * 1000;
+
+export function canReuseCatalogForTargets(
+  cached: Catalog | undefined,
+  resourceIds: readonly string[],
+  maxAgeMs = CATALOG_REUSE_MAX_AGE_MS,
+): cached is Catalog {
+  if (!cached || resourceIds.length === 0 || cached.warnings.length > 0) {
+    return false;
+  }
+
+  let hasPageTarget = false;
+  for (const rid of resourceIds) {
+    const target = cached.resources.find(r => r.id === rid);
+    if (!target) {
+      return false;
+    }
+    // Downloading a folder must always perform a live scan so newly uploaded descendants
+    // or previously unvisited subfolders are never missed.
+    if (target.kind === 'folder') {
+      return false;
+    }
+    if (target.kind === 'page') {
+      hasPageTarget = true;
+    }
+  }
+
+  if (hasPageTarget) {
+    const scannedMs = Date.parse(cached.scannedAt);
+    if (Number.isNaN(scannedMs)) {
+      return false;
+    }
+    const ageMs = Date.now() - scannedMs;
+    if (ageMs > maxAgeMs || ageMs < -60_000) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+async function resolveCourseAndCatalogForJob(
+  client: Blackboard,
+  courseId: string,
+  resourceIds?: string[],
+): Promise<{ course: Course; catalog: Catalog }> {
+  if (resourceIds && resourceIds.length > 0) {
+    const known = matchCourses(await cachedCourses(), courseId);
+    if (known.length > 1) {
+      throw new Error('课程代码对应多个学期，请使用课程 ID。');
+    }
+    const candidateId =
+      known.length === 1
+        ? known[0].id
+        : /^_\d+_\d+$/.test(courseId)
+          ? courseId
+          : undefined;
+    if (candidateId) {
+      const cached = await cachedCatalog(candidateId);
+      if (canReuseCatalogForTargets(cached, resourceIds)) {
+        return { course: cached.course, catalog: cached };
+      }
+    }
+
+    const course = await findCourse(client, courseId);
+    if (course.id !== candidateId) {
+      const cachedById = await cachedCatalog(course.id);
+      if (canReuseCatalogForTargets(cachedById, resourceIds)) {
+        return { course, catalog: cachedById };
+      }
+    }
+    return { course, catalog: await client.scan(course) };
+  }
+
+  const course = await findCourse(client, courseId);
+  return { course, catalog: await client.scan(course) };
+}
+
 export async function runJob(id: string, options: JobRunOptions = {}): Promise<void> {
   const file = jobFile(id);
   const job = await getJob(id);
@@ -305,8 +384,11 @@ export async function runJob(id: string, options: JobRunOptions = {}): Promise<v
       }
 
       try {
-        const course = await findCourse(client, courseId);
-        const catalog = await client.scan(course);
+        const { course, catalog } = await resolveCourseAndCatalogForJob(
+          client,
+          courseId,
+          job.resourceIds,
+        );
         job.warnings.push(...catalog.warnings.map(w => `${course.code}: ${w}`));
         const root = await courseDirectory(course);
         await ensureDirectory(root, root);

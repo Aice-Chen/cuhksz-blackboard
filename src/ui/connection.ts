@@ -2,7 +2,7 @@ import { App, applyDocumentTheme, applyHostStyleVariables, type McpUiHostContext
 
 type Login = { status: string; message?: string; error?: string };
 type Snapshot = { login?: Login; connection?: string; authenticated?: boolean; message?: string; savedAt?: string | null; site?: string };
-const app = new App({ name: 'Blackboard 账户连接', version: '0.1.8' });
+const app = new App({ name: 'Blackboard 账户连接', version: '0.2.0' });
 const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const connect = el<HTMLButtonElement>('connect');
 const refreshButton = el<HTMLButtonElement>('refresh');
@@ -34,10 +34,30 @@ function error(message?: string) {
   el('error').hidden = !message;
   el('error').textContent = message ?? '';
 }
+function parseToolPayload<T>(result: {
+  structuredContent?: unknown;
+  content?: Array<{ type: string; text?: string }>;
+}): T | undefined {
+  if (result.structuredContent !== undefined) {
+    return result.structuredContent as T;
+  }
+  const textBlock = result.content?.find(c => c.type === 'text' && typeof c.text === 'string');
+  if (!textBlock?.text) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(textBlock.text) as T;
+  } catch {
+    return undefined;
+  }
+}
+
 async function call<T>(name: string): Promise<T> {
   const result = await app.callServerTool({ name, arguments: {} });
   if (result.isError) throw new Error(result.content.filter(c => c.type === 'text').map(c => c.text).join('\n') || '操作未完成，请重试。');
-  return result.structuredContent as T;
+  const payload = parseToolPayload<T>(result);
+  if (payload === undefined) throw new Error('未能解析服务返回状态。');
+  return payload;
 }
 function schedule() {
   clearTimeout(timer);
@@ -79,7 +99,7 @@ function hostContext(ctx?: Partial<McpUiHostContext>) {
 }
 app.onhostcontextchanged = hostContext;
 app.ontoolresult = result => {
-  const initial = result.structuredContent as Snapshot | undefined;
+  const initial = parseToolPayload<Snapshot>(result);
   if (!verified && initial?.login) { snapshot = initial; render(); }
 };
 app.onteardown = async () => { disposed = true; clearTimeout(timer); return {}; };

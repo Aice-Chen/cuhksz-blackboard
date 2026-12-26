@@ -10,7 +10,12 @@ import {
 import { courseDirectory } from './download.js';
 import { LoginRequired, type Catalog, type Course, type ProbedFileMetadata, type Receipt, type Resource } from './types.js';
 import { assignmentRef, ltiRef } from './native.js';
-import type { EnrichedCourse, EnrichedResource, ResourceAttachmentSummary } from './parse.js';
+import {
+  parseCuhkszTerm,
+  type EnrichedCourse,
+  type EnrichedResource,
+  type ResourceAttachmentSummary,
+} from './parse.js';
 
 export const COURSE_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -123,14 +128,48 @@ export function resourceReference(
   };
 }
 
-export async function listCourses(refresh = true) {
+export interface CourseFilterOptions {
+  onlyAvailable?: boolean;
+  term?: string;
+}
+
+export function filterCourses<T extends Course & { available?: boolean }>(
+  courses: readonly T[],
+  options: CourseFilterOptions = {},
+): T[] {
+  let filtered = [...courses];
+  if (options.onlyAvailable) {
+    filtered = filtered.filter(c => c.available !== false);
+  }
+  const rawTerm = options.term?.trim();
+  if (rawTerm) {
+    const normalizedCodeTerm = /^\d{2}(?:10|20|30)$/.test(rawTerm)
+      ? parseCuhkszTerm(`XX0000${rawTerm}:`)?.toLowerCase()
+      : undefined;
+    const needle = rawTerm.toLowerCase();
+    filtered = filtered.filter(c => {
+      const courseTerm = (c.term ?? '').toLowerCase();
+      if (!courseTerm) {
+        return false;
+      }
+      if (normalizedCodeTerm && courseTerm === normalizedCodeTerm) {
+        return true;
+      }
+      return courseTerm === needle || courseTerm.includes(needle);
+    });
+  }
+  return filtered;
+}
+
+export async function listCourses(refresh = true, options: CourseFilterOptions = {}) {
   if (!refresh) {
-    const cached = await cachedCourses();
+    const cached = filterCourses((await cachedCourses()) as EnrichedCourse[], options);
     return { courses: cached, cached: true };
   }
   const b = await Blackboard.open();
   try {
-    return { courses: await b.courses(), cached: false };
+    const live = filterCourses((await b.courses()) as EnrichedCourse[], options);
+    return { courses: live, cached: false };
   } finally {
     await b.close();
   }
@@ -138,23 +177,26 @@ export async function listCourses(refresh = true) {
 
 export async function listResources(
   courseId: string,
-  refresh = true,
+  refresh = false,
   parentId?: string,
   offset = 0,
   limit = 100,
 ) {
-  const known = matchCourses(await cachedCourses(), courseId);
-  if (known.length === 1) {
-    courseId = known[0].id;
-  } else if (known.length > 1) {
-    throw new Error('课程代码对应多个学期，请使用课程 ID。');
+  let catalog: Catalog | undefined;
+  if (!refresh) {
+    const known = matchCourses(await cachedCourses(), courseId);
+    if (known.length > 1) {
+      throw new Error('课程代码对应多个学期，请使用课程 ID。');
+    }
+    if (known.length === 1) {
+      catalog = await cachedCatalog(known[0].id);
+    } else if (/^_\d+_\d+$/.test(courseId)) {
+      catalog = await cachedCatalog(courseId);
+    }
   }
 
-  let catalog = await cachedCatalog(courseId);
-  if (!refresh && !catalog) {
-    throw new Error('该课程没有本地资源缓存，请先使用 refresh=true 扫描。');
-  }
-  if (refresh || !catalog) {
+  const needScan = refresh || !catalog;
+  if (needScan) {
     const b = await Blackboard.open();
     try {
       const course = await resolveCourse(b, courseId);
@@ -162,6 +204,10 @@ export async function listResources(
     } finally {
       await b.close();
     }
+  }
+
+  if (!catalog) {
+    throw new Error('该课程没有可用的资源目录缓存。');
   }
 
   const root = path.resolve(await courseDirectory(catalog.course));
@@ -192,7 +238,7 @@ export async function listResources(
     total: all.length,
     nextOffset: offset + limit < all.length ? offset + limit : null,
     fetchedAt: catalog.scannedAt,
-    cached: !refresh,
+    cached: !needScan,
     complete: catalog.warnings.length === 0,
     sourceUrl: catalog.course.url,
     note: 'downloaded 表示历史下载记录；远端是否更新以及本地文件是否完整，会在下载时验证。',

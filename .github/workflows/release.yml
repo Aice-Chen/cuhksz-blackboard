@@ -1,0 +1,82 @@
+name: CI and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run TypeScript typecheck
+        run: npm run check
+
+      - name: Run automated test suite
+        run: npm test
+
+      - name: Build plugin and server bundles
+        run: npm run build
+
+      - name: Run offline MCP connection smoke test
+        run: node scripts/smoke-connection.mjs
+
+  image:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build linux/amd64 container image for smoke validation
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          load: true
+          push: false
+          platforms: linux/amd64
+          tags: |
+            cuhksz-blackboard:test
+            ghcr.io/aice-chen/cuhksz-blackboard:${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/Aice-Chen/cuhksz-blackboard
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+
+      - name: Verify hardened container runtime and OAuth discovery endpoints
+        run: node scripts/smoke-container.mjs cuhksz-blackboard:test
+
+      - name: Push verified image to GHCR
+        run: docker push ghcr.io/aice-chen/cuhksz-blackboard:${{ github.ref_name }}

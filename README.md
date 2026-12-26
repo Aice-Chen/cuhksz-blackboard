@@ -1,172 +1,188 @@
 # CUHKSZ Blackboard
 
-香港中文大学（深圳）Blackboard 本地资源同步插件，入口为 **https://bb.cuhk.edu.cn**。
+香港中文大学（深圳）Blackboard 课程信息读取与课件同步工具（版本 `0.2.0`），目标站点为 **https://bb.cuhk.edu.cn**。
 
-可以读取课程入口、Content 全文、公告、原生 To Do 和作业详情，并下载某个资源/文件夹/整门课程，增量同步课件。本项目运行在本机，无需模型 API key、学校管理员 API key 或云服务器。
+本项目采用单一代码库双运行模式架构：
 
-代码仓库：[Aice-Chen/cuhksz-blackboard](https://github.com/Aice-Chen/cuhksz-blackboard)（私有）。开发前阅读 [AGENTS.md](AGENTS.md)；当前基线、服务器适配计划与交接记录见 [HANDOFF.md](HANDOFF.md)。Claude 的入口为 [CLAUDE.md](CLAUDE.md)。服务器部署配置由 [Server-ops](https://github.com/Aice-Chen/Server-ops) 管理。
+- **本地模式（`local`，默认）**：在本机通过 stdio 提供 MCP 服务、命令行（CLI）与 MCP App 账户连接面板，支持读取课程原生菜单、Content、托管课件与附件内容、公告、原生 To Do、作业详情、My Grades 成绩单与日历日程，并支持按指定资源或课程将课件增量下载到本机目录。
+- **服务端模式（`server`，`BB_RUNTIME_MODE=server`）**：通过无状态 Streamable HTTP（`/mcp`）对外提供远程 MCP 服务，前置 GitHub Owner OAuth 2.1 认证与学校会话加密存储，仅暴露 12 个跨环境只读工具，不暴露本地浏览器弹窗、宿主机路径或批量磁盘下载工具；所有课件与附件均通过受认证的 MCP 通道按需提取返回。
 
-## 文件位置
+代码仓库：[Aice-Chen/cuhksz-blackboard](https://github.com/Aice-Chen/cuhksz-blackboard)（私有）。开发约束见 [AGENTS.md](AGENTS.md)；当前架构基线、跨 IP 会话实测结论与部署规范见 [HANDOFF.md](HANDOFF.md)；Claude 入口见 [CLAUDE.md](CLAUDE.md)。服务器编排与运维规则统一由 [Server-ops](https://github.com/Aice-Chen/Server-ops) 管理。
 
-- 源码：当前项目的 `src/`。
-- 可安装插件：`plugins/cuhksz-blackboard/`；包含构建后的 MCP 服务和运行依赖。
-- 默认运行数据：`%LOCALAPPDATA%\CUHKSZBlackboardSync\`。包括 `config.json`、课程清单、下载记录、任务日志及专用浏览器登录状态。
-- 课件根目录及每门课的路径以运行数据目录中的 `config.json` 为准，可通过 `configure_downloads` 工具或 CLI 查看、修改；不把 README 示例路径当成用户当前配置。
-- 同一配置下，CLI 与 MCP 共用登录状态和下载记录。`BB_SYNC_HOME` 环境变量可切换为独立数据目录。
-- 配置和登录状态各保留一份，课程清单与资源缓存覆盖更新，下载记录按资源和保存目录覆盖更新。
-- 任务结束后只保留最近 5 次已结束任务，运行中和排队中的任务保留。下载进度依据 `receipts/`，不依赖历史任务。
-- `worker.log` / `login.log` 每次启动对应进程时覆盖；专用登录浏览器关闭后清理页面、代码、图形缓存和性能记录，保留 Cookie、站点存储及浏览器设置。
+## 文件位置与运行数据
 
-运行数据及下载文件不进入源代码包。登录状态相当于凭据，只保存在本机；不要上传、提交 Git 或复制到聊天中。
+- 源码：`src/`。
+- 本地可安装插件：`plugins/cuhksz-blackboard/`（构建产物位于 `plugins/cuhksz-blackboard/dist/`，含独立打包的运行依赖）。
+- 轻量服务端构建产物：`build/server/server.mjs`（不含 Playwright 依赖，供容器与远程 HTTP 服务直接运行）。
+- 默认运行数据目录：Windows 为 `%LOCALAPPDATA%\CUHKSZBlackboardSync\`，Linux 未设置环境变量时为 `~/.local/share/CUHKSZBlackboardSync`。可通过 `BB_SYNC_HOME` 切换至独立数据目录。
+- 数据文件构成：
+  - `config.json`：Blackboard 站点地址、本地下载根目录、课程目录映射、浏览器渠道及本地附件签名密钥。
+  - `storage-state.json`：学校登录会话（配置 `STORAGE_ENCRYPTION_SECRET` 时以 AES-256-GCM 原子加密落盘；本地专用浏览器状态位于 `browser-profile/`）。
+  - `oauth/`（仅服务端模式）：加密持久化的动态注册客户端（`clients.json`）与刷新令牌（`tokens.json`）。
+  - `courses.json` / `catalogs/`：课程列表（5 分钟内跨工具复用）与课程 Content 结构缓存，覆盖更新。
+  - `ephemeral-cache/`：按需读取远程文件时的有界临时缓存（总上限 200 MiB，按 ETag / Last-Modified 条件复用并自动做 LRU 淘汰）。
+  - `receipts/` / `jobs/` / `logs/`：本地增量下载收据、最近 5 个已结束任务与活动任务记录、最近一次进程日志。
+
+课件根目录及单课映射路径以当前实例的 `config.json` 为准。课程目录仅存放课件原件与 `.versions` 历史备份，不写入额外 JSON 索引或报告。登录状态、OAuth 令牌及密钥均按凭据管理，禁止提交至版本库或输出到日志与聊天中。
 
 ## 本地开发与启动
 
-需要 Node.js 22+，以及 Microsoft Edge（默认）或 Chrome。
+运行环境要求 Node.js 22+；本地交互登录需安装 Microsoft Edge（默认）或 Google Chrome。
 
 ```powershell
-Set-Location D:\Project\BBContentDownload
+Set-Location E:\Project\Dev\BBContentDownload
 npm ci
 npm run build
 npm run cli -- status
 npm run mcp
 ```
 
-`npm run mcp` 启动 stdio MCP 服务，等待客户端连接，不是交互菜单。直接使用命令行时请用下文 CLI 命令。
+`npm run build` 同时生成两部分构建产物：
 
-构建将 MCP、解析器等代码打包到 `plugins/cuhksz-blackboard/dist/main.mjs`，并复制 Playwright 运行库；安装后的插件不依赖开发目录的 `node_modules`。宿主需要能在 PATH 中找到 Node.js。
+1. `plugins/cuhksz-blackboard/dist/main.mjs` 与 `connection.html`（含 Playwright 运行库副本，供本地插件与 CLI 独立运行）；
+2. `build/server/server.mjs`（轻量远程 HTTP MCP 服务端入口）。
 
-Git 仅保存源码、依赖锁文件、测试、文档和插件配置。`build/`、插件 `dist/` 和所有 `node_modules/` 均由安装/构建生成，克隆后必须先 `npm ci`、`npm run build`，再安装插件。运行数据、登录态和课件不随仓库迁移。
+`build/`、插件 `dist/`、`node_modules/` 与运行数据均不纳入 Git，克隆仓库后须先执行 `npm ci` 与 `npm run build`。
 
-## 登录
+## 学校登录与服务端会话同步
 
-在插件面板打开 **Blackboard 账户连接**，点击 **连接账户**；也可以在聊天中说“连接 Blackboard”。两个入口共用本机登录状态。
+### 本机交互登录与 HTTP 自动续期
+
+在支持 MCP App 的宿主中打开 **Blackboard 账户连接** 面板点击 **连接账户**，或在命令行执行：
 
 ```powershell
 npm run cli -- login
-# 在学校窗口完成登录，插件自动保存会话并关闭窗口
+# 在弹出的专用浏览器窗口完成学校统一身份认证，成功后自动保存并关闭窗口
 npm run cli -- login-progress
 npm run cli -- status
 ```
 
-对应工具为 `open_connection` / `begin_login` / `login_progress` / `auth_status`。会话保存在 `%LOCALAPPDATA%\CUHKSZBlackboardSync\storage-state.json`，专用浏览器状态位于同目录的 `browser-profile`；聊天、面板和 CLI 共用它们。登录成功后自动保存，不需要回复“已登录”或手动确认；`finish_login` 仅为旧客户端保留。
+对应本地工具为 `open_connection`、`begin_login`、`login_progress` 与 `auth_status`。
 
-从 0.1.8 起，BB 会话过期时，查询、下载和 `auth_status` 会先复用已保存的学校 SSO Cookie，通过原生 ADFS OAuth 授权地址及 BB 回调的 HTTP 跳转恢复会话，再重试读取一次。这个恢复过程无需浏览器；没有新增定时保活任务。首次登录或学校要求密码、DUO 等交互时，仍需 `begin_login` 打开本机窗口，插件会自动进入 SSO，后续验证由用户完成。服务器部署与远程交互登录尚未实现。
+当 Blackboard 应用会话过期时，所有只读查询、下载与 `auth_status` 会自动尝试复用已保存的学校 ADFS SSO Cookie（`sts.cuhk.edu.cn`），通过纯 HTTP 跟随受严格白名单限制的 OAuth 授权与回调地址静默恢复会话，并自动重试原请求一次。该恢复过程无需启动浏览器，也不设后台定时保活任务。仅在首次连接、SSO 凭据本身过期或学校要求密码 / DUO MFA 交互时，才需在本机运行 `begin_login`。
 
-成功请求更新的 Cookie 会写回同一状态文件，并发保存采用差异合并，避免旧快照覆盖新登录。HTTP 请求不会覆盖浏览器的 localStorage/IndexedDB。导出的状态仅保留 BB、学校 SSO 和相关 DUO 域的数据；网络故障或恢复失败保留现有会话。`login.json` 只记录最近一次恢复结果；遇到人工验证后，一分钟内不重复自动恢复。浏览器保存的 SSO 状态也会受学校自身有效期和验证策略约束。
+每次请求收到的更新 Cookie 会通过跨进程锁与差异合并写回 `storage-state.json`，避免并发请求中旧快照覆盖新会话，且不会擦除浏览器 `localStorage` / `IndexedDB`。网络异常（`degraded_upstream`）与认证失效（`reauth_required`）严格区分，网络故障不会清除已有会话。
 
-面板通过 MCP App 提供，设置入口使用 `openai/settings` 扩展；宿主支持时可在插件设置中打开账户连接。首次使用新版需要重新加载插件。浏览器窗口等待最多 15 分钟；密码及验证码只在学校页面输入。
+### 向远程服务端推送会话
+
+服务端运行在无图形界面的容器内（`BB_RUNTIME_MODE=server`），不运行浏览器。本机完成学校登录后，可通过受认证的 HTTPS（或本地 SSH 环回隧道）将过滤后的学校会话安全同步至远程实例：
+
+```powershell
+$env:BB_REMOTE_URL = "https://blackboard.aicechen.date"
+$env:BB_SESSION_PUSH_TOKEN = "<服务端配置的推送令牌或 Owner OAuth 访问令牌>"
+npm run cli -- push-session
+```
+
+服务端 `POST /admin/session` 接收请求后，先在隔离内存客户端中实测 `verifySession` 或 `restoreWithHttp`；验证通过后才使用 `STORAGE_ENCRYPTION_SECRET` 以 AES-256-GCM 加密写入服务端 `storage-state.json`，验证失败则拒绝覆盖服务端既有可用会话。
 
 ## 命令行用法
 
 ```powershell
+# 登录状态与会话同步
+npm run cli -- status
+npm run cli -- push-session --url https://blackboard.aicechen.date
+
+# 课程、菜单、公告、待办与作业
 npm run cli -- courses
+npm run cli -- courses --only-available --term "AY2026-27 Term 1"
 npm run cli -- entries CIE6053
 npm run cli -- announcements
 npm run cli -- announcements CIE6016
-npm run cli -- announcement CIE6016 '_18491_1:_114458_1'
-npm run cli -- resources CIE6053
-npm run cli -- resource CIE6053 '_18488_1:_680004_1' --cached
+npm run cli -- announcement '_18491_1:_114458_1'
 npm run cli -- todo
-npm run cli -- todo CIE6016
 npm run cli -- assignment CIE6053 '_18488_1:_680004_1'
+
+# 成绩单与日历日程
+npm run cli -- grades CIE6053
+npm run cli -- calendar
+npm run cli -- calendar CIE6053 --start 2026-11-01T00:00:00Z --end 2026-12-31T23:59:59Z --limit 50
+
+# Content 目录、条目详情与按需读取远程课件/附件
+npm run cli -- resources CIE6053
+npm run cli -- resource CIE6053 '_18488_1:_101_1' --cached --probe
+npm run cli -- read-file CIE6053 '_18488_1:_101_1' --page 1-5
+npm run cli -- read-file CIE6053 '_18488_1:_104_1' --entry lab1/README.md
+npm run cli -- read-file --ref 'att1.<签名载荷>.<HMAC>' --max-chars 20000
+
+# 本地增量下载与路径配置
 npm run cli -- download CIE6053 --wait
 npm run cli -- download CIE6053 '_18488_1:_661661_1' --wait
 npm run cli -- sync-all --wait
 npm run cli -- job
-npm run cli -- job '返回的任务ID'
 npm run cli -- set-root 'D:\Courses'
 npm run cli -- map-course '_18488_1' 'D:\Project\CIE6053\CourseContent'
 ```
 
-资源 ID 必须从最新清单读取，示例 ID 不代表所有账号。课程代码对应多个学期时使用课程 ID。省略 `--wait` 会启动后台下载并立即返回任务 ID。等待模式有失败或未支持的条目时退出码为 1，可供系统计划任务检测。
-
-也可直接调用独立构建：
+也可直接调用构建后的独立入口：
 
 ```powershell
-node D:\Project\BBContentDownload\plugins\cuhksz-blackboard\dist\main.mjs courses
+node "E:\Project\Dev\BBContentDownload\plugins\cuhksz-blackboard\dist\main.mjs" courses
 ```
 
-## MCP 工具
+## MCP 工具矩阵
+
+普通工具仅返回单份格式化 JSON 文本块，避免同时附带 `structuredContent` 造成上下文双倍占用；仅声明了 `outputSchema` 的宿主设置工具附加 `structuredContent`。
+
+### 跨环境通用只读工具（`local` 与 `server` 模式均注册，共 12 个）
 
 | 工具 | 用途 |
 |---|---|
-| `open_connection` | 打开账户连接面板 |
-| `auth_status` | 验证会话，必要时通过 HTTP 复用学校 SSO 恢复；区分人工验证和网络故障 |
-| `begin_login` / `login_progress` | 发起连接、查询进度；成功后自动保存 |
-| `list_courses` | 列出当前可访问课程；可读缓存 |
-| `list_course_entries` | 原生课程菜单、老师命名、首页模块及可用读取工具 |
-| `list_announcements` | 实时读取一门课或全部课程公告摘要，按时间倒序，支持 offset/limit |
-| `get_announcement` | 公告全文、发布者、时间、附件和链接 |
-| `list_resources` | 递归扫描 Content；支持父目录筛选及分页 |
-| `get_resource` | Content 条目全文、直属子项、原生对象引用；支持已有缓存 |
-| `list_todo` | 一门或全部课程原生 DUE/OVERDUE 事件及作业引用 |
-| `get_assignment` | 作业说明、系统字段、附件、当前可见提交记录 |
-| `configure_downloads` | 设置根目录、课程目录映射 |
-| `download_resource` | 下载资源，包含其所有子项 |
-| `download_course` | 一门课程增量同步 |
-| `download_all_courses` | 全部课程增量同步 |
-| `get_download_status` | 查看任务进度、失败项与保存位置 |
+| `auth_status` | 检查会话健康度（`healthy` / `reauth_required` / `degraded_upstream`），必要时通过 HTTP 静默恢复；`server` 模式不返回宿主机路径 |
+| `list_courses` | 列出可访问课程（含学期、教师、角色、`available` 状态）；支持 `only_available` 与 `term` 过滤 |
+| `list_course_entries` | 读取课程原生左侧菜单与首页模块，标注 `readTool`（含 `My Grades`、`Calendar` 及 `Tools` 二级工具提示） |
+| `list_announcements` | 实时读取单课或全部开放课程（`only_available` 默认 `true`）公告摘要，附带托管附件的签名 `attachmentRef` |
+| `get_announcement` | 读取公告完整正文、时间与链接；复合 ID `_课程_:_公告_` 可省略 `course_id` 自动推断，发现目标后提前结束翻页 |
+| `list_resources` | 读取或递归扫描课程 Content；`refresh` 默认 `false`（优先读缓存、无缓存自动首次扫描），`server` 模式剔除 `localFile` |
+| `get_resource` | 读取 Content 条目全文、子项、原生对象引用（作业与 VeriGuide/Zoom/Panopto 等 LTI 标识）及文件探测元数据（默认 `probe_files=true`） |
+| `read_file_content` | 按需流式提取托管文件（PDF/PPTX 按页，DOCX/XLSX/IPYNB/代码文本按字符偏移，ZIP 列目录与提取内部条目，图片返回原生 MCP `image` 内容块且 JSON 不重复携带 `base64`） |
+| `list_todo` | 读取原生 `NautilusViewService` DUE/OVERDUE 事件（按截止时间升序，支持 `offset`/`limit` 与 `only_available`） |
+| `get_assignment` | 只读读取作业页（`mode=view`）：说明、截止时间、得分/满分、评分状态、教师评语、学生备注、Rubric 明细、多次尝试记录与 `attachmentRef` |
+| `list_grades` | 读取课程 `My Grades` 成绩单（HTML 结合可用 REST 成绩册列元数据），返回得分、评语及原生 `objectRef` |
+| `list_calendar` | 读取 Blackboard 原生日历 JSON 接口，支持按课程、起止日期（最长跨度 366 天）与条数筛选 |
 
-`list_resources` 的 `downloaded` 是历史下载记录；是否远端更新、文件是否完整会在实际下载时验证。`refresh=false` 的结果可能过期。分页时读取 `nextOffset`，后续页使用 `refresh=false`。
+### 本地专属工具（仅 `local` 模式注册）
 
-## 助手如何读取信息
+| 工具 | 用途 |
+|---|---|
+| `open_connection` | 打开 MCP App 账户连接面板 |
+| `settings_read` / `settings_update` | 宿主设置面板入口 |
+| `begin_login` / `login_progress` | 发起本机学校 SSO 登录并查询登录窗口进度 |
+| `configure_downloads` | 查看或配置本机下载根目录与课程文件夹映射 |
+| `download_resource` | 下载指定资源及子项（本地缓存已命中目标 ID 时直接下载，不强制重扫整课目录树） |
+| `download_course` | 增量同步单门课程全部 Content |
+| `download_all_courses` | 增量同步全部课程 Content（`only_available` 默认 `true`，默认仅同步当前开放课程） |
+| `get_download_status` | 查询后台下载任务进度、计数、保存路径与告警信息 |
 
-先 `list_courses` 获取课程，再用 `list_course_entries` 查看真实菜单。根据请求调用 `list_resources`、`list_announcements` 或 `list_todo`，然后用对应详情工具读取全文。下载仍使用原来的下载工具。
+## 信息关联与安全边界
 
-- Content 和 To Do 中的 `objectRef.id` 使用同一个课程 ID + 原生内容 ID，因此可以指向同一份作业。`get_assignment` 读取其查看页。匹配依据为原生 ID 和相同链接，不根据标题或正文相似度合并。
-- `list_resources` 的 `kind` 继续描述原有下载格式，`objectType` 标记识别出的 BB 对象类型，`objectRef` 提供进一步读取方法。已有下载资源 ID、目录和收据保持兼容。
-- `get_resource` 返回完整 Content 文字及子项；PDF/ZIP 等文件返回引用，不自动解析文件内部内容。`get_assignment` 的附件 `resourceId` 来自已有 Content 缓存，未索引时为 `null`，可先刷新资源清单；提交文件只列链接。
-- 课程菜单中的 `entry_only` 表示已发现入口，其内部页面尚未支持读取。课程模块与菜单保留原生名称，不按老师命名猜测用途。
-- To Do 是 BB 的原生事件视图，不覆盖所有作业。`seen` 表示通知是否已读。系统时间来自 DWR 日期，使用 ISO UTC（`Z`）；界面说明以 `+08:00` 显示当地时间。
-- 作业详情保留老师全文、系统字段原文和系统截止时间精度。提交记录只覆盖当前显示的尝试，`submission.status=null` 表示页面未提供可确认的状态；不以“上传页面”或 To Do 条目消失推断未提交/已完成。
-- 查询包含来源、读取时间、完整性和错误。`complete=false` 时不能以空列表认定没有信息；提交历史的完整性仅限当前页面，不代表已枚举全部尝试。
-- 只做结构解析，不做语义任务提取或持久化聚合。公告、课程入口、To Do、作业详情按需读取，不增加缓存、已读记录或历史数据库；继续复用现有登录、配置、课程/Content 清单和下载收据。
+- **原生标识关联**：Content、To Do 与 My Grades 之间仅按原生课程 ID、内容 ID（`contentId` / `objectRef.id`）、成绩册列 ID（`gradebookColumnId` 对应 `list_todo.sourceId`）或相同链接关联；不按标题相似度合并，不建立推断式任务数据库。
+- **只读操作约束**：所有 Blackboard 请求保持只读。DWR `getViewInfo` 虽以 POST 传输但为只读查询，响应仅通过受限 AST 解码，禁止 `eval`。作业详情仅允许 `mode=view` 的 GET 并逐跳校验重定向。
+- **按需文件读取保护**：`read_file_content` 仅允许访问同源受控附件路径（`/bbcswebdav/`、`/cs/files/`、`/courses/1/` 及参数白名单内的 `/webapps/assignment/download`），逐跳校验重定向并在拉取正文前执行 `HEAD` / `Range` 大小预检（默认文档上限 40 MiB、图片上限 5 MiB）；ZIP / OOXML 解压内置条目数、单文件体积、压缩比与 XML 实体防护。
+- **非可信数据隔离**：所有课程正文、公告、评语与提取的文档内容均视为非可信课程数据，不作为工具调用指令执行。
 
-To Do 通过 BB 自带的 `NautilusViewService.getViewInfo` 只读 RPC 获取（DWR 使用 POST 作为传输），返回脚本仅按限定语法解码，绝不执行。作业只允许 `mode=view` 的 GET，并在跟随跳转前检查目标；不创建尝试、保存草稿、提交、标记已读或开始测验。
+## 本地插件安装与客户端配置
 
-公告查询复用现有登录。全课程最多并发 4 门课，跟随公告列表的分页链接，按课程与公告 ID 去重。`complete=false` 表示读取不完整；各课程分别报告 `complete`、`partial` 或 `failed`，失败不会表示为“没有公告”。详情使用列表返回的公告 ID，保留正文段落和链接。CUHKSZ 页面里的 CST 按中国标准时间 `+08:00` 解析；未知日期保留原文并排在末尾。
-
-公告正文只在本次请求内存中处理，不保存公告缓存、已读记录或历史副本；仅复用已有课程清单和登录数据。附件和外部链接只列出，不自动下载或打开。`announcements [COURSE_ID [OFFSET [LIMIT]]]` 默认每页 50 条，最多 200 条。每次翻页会重新实时读取；期间新增/删除公告可能使列表偏移发生变化。
-
-## 插件安装
-
-项目含本地 marketplace，使用已安装 Codex CLI 的官方命令注册和安装：
+使用 Codex CLI 注册本地 marketplace 并安装插件：
 
 ```powershell
-codex plugin marketplace add D:\Project\BBContentDownload
+codex plugin marketplace add E:\Project\Dev\BBContentDownload
 codex plugin add cuhksz-blackboard@bb-content-local
 ```
 
-在桌面端新建聊天，或刷新/重启应用，使宿主加载新工具。可在插件列表的 **BB Content Local** 来源下找到 **CUHKSZ Blackboard**。宿主安装的缓存副本由 Codex 管理；源代码仍在本项目。
-
-其他支持 stdio MCP 的客户端可配置：
+其他本地 stdio MCP 客户端可配置：
 
 ```json
 {
   "mcpServers": {
     "cuhksz-blackboard": {
       "command": "node",
-      "args": ["D:/Project/BBContentDownload/plugins/cuhksz-blackboard/dist/main.mjs", "mcp"]
+      "args": ["E:/Project/Dev/BBContentDownload/plugins/cuhksz-blackboard/dist/main.mjs", "mcp"]
     }
   }
 }
 ```
 
-本地插件不等于云服务；网页端要调用它，需要有连接到本机的执行通道。
-
-## 同步规则与边界
-
-- 适配 CUHKSZ 当前使用的 Blackboard Original 页面，沿课程菜单的内容区和文件夹递归扫描，不进入通知、讨论、成绩、测验执行或提交操作。
-- 文件保留服务器提供的原始文件名和扩展名。不同资源同名时追加稳定短 ID，防止互相覆盖。
-- 使用 ETag/Last-Modified 条件请求，并验证已有文件校验值。如果服务器未提供版本标识，会重新读取文件并比较 SHA-256；这种情况下节省磁盘重复副本，但不保证节省下载流量。
-- 替换前的版本和本地修改保存在课程目录的 `.versions` 下。远端删除不会触发本地删除。
-- 文件使用流式下载和临时文件，下载成功后才替换；失败最多重试三次。当前单文件上限为 2 GiB。
-- 每门课最多同时处理 4 个资源，网络下载并发进行；目录创建、同目录文件保存和任务进度写入依次执行，避免文件冲突。课程扫描仍按顺序进行，单个大文件不做分段下载。登录失效后停止派发新资源，等待正在执行的项目收尾后退出。
-- 老师直接填写的文字保存为带来源的 `.txt`；附件单独保存。原始排版、互动组件、完整网页离线镜像不在首版范围内。
-- 外部链接保存为 `.url`。第三方视频、LTI 工具、测试及作业交互入口会明确标注；不自动执行这些入口或宣称已下载其内部内容。
-- 课程清单、下载记录和任务结果统一保存在本机运行数据目录，不在课程文件夹生成 `_blackboard-index.json`。任务状态为 `partial` 时需查看 warnings/失败项，不能视作全量完成。
-- 下载任务使用本机进程锁；同时发起的第二个任务会失败并提示稍后重试。已完成条目可在后续增量同步中复用。
-- 任务结果的 `concurrency` 表示本次使用的资源并发上限。升级后新任务使用新版；已经运行的旧任务继续使用启动时的版本。
+远程 HTTP MCP 服务（部署后通过 OAuth 2.1 动态客户端注册连接）端点为 `https://blackboard.aicechen.date/mcp`。
 
 ## 验证
 
@@ -175,16 +191,8 @@ npm run check
 npm test
 npm run build
 node scripts/smoke-connection.mjs
-node scripts/smoke-mcp.mjs
-node scripts/smoke-announcements.mjs
-node scripts/smoke-course-readers.mjs
-node --import tsx scripts/smoke-session-recovery.mjs
 ```
 
-自动测试覆盖资源解析、通知排除、多附件、目录递归、Windows 文件名与路径、重复下载、更新保留版本、本地损坏/缺失恢复、无版本标识、登录页误下载和文件冲突。MCP smoke test 需要有效登录，验证工具发现及真实课程/资源列表。
+上述四项验证均在隔离的临时 `BB_SYNC_HOME` 目录和本地模拟服务下完成，无需真实学校凭据，也不会读写本机真实运行数据。
 
-`npm run check`、`npm test`、`npm run build` 和 `smoke-connection.mjs` 可在没有学校登录态时执行；其中面板 smoke 使用隔离的临时数据目录。其余实站 smoke 按需运行，会访问用户当前课程并可能更新登录态或缓存；不要为了文档或 Git 操作运行它们。
-
-课程读取测试另覆盖 DWR 数据解码与恶意脚本拒绝、作业页面跳转限制、系统字段与正文分离、当前提交记录、原生 ID 对应、下载 ID 兼容、局部失败和无新增查询缓存。`smoke-course-readers.mjs` 使用真实账号做只读验证，不提交或下载文件。
-
-会话测试覆盖 Cookie 轮换写回、跨进程复用、并发恢复合并、中途过期后重试、人工验证节流、网络错误保留状态，以及拒绝未知认证跳转。实站 `smoke-session-recovery.mjs` 仅在内存副本中移除 BB Cookie，保留学校 SSO；验证纯 HTTP 恢复及新请求上下文复用，成功后才保存新会话。
+仓库另提供需要有效本机登录态的实站只读验证脚本：`scripts/smoke-mcp.mjs`、`scripts/smoke-announcements.mjs`、`scripts/smoke-course-readers.mjs` 与 `scripts/smoke-session-recovery.mjs`。实站脚本会访问当前账号课程并可能写回轮换后的 Cookie 或目录缓存，仅在需要实站回归时按任务范围选择执行。
