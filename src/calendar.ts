@@ -1,5 +1,5 @@
-import { Blackboard, cachedCourses, looksLikeLogin } from './blackboard.js';
-import { resolveCourse } from './api.js';
+import { Blackboard, looksLikeLogin } from './blackboard.js';
+import { getCachedOrLiveCourses, resolveCourse } from './api.js';
 import { LoginRequired, type Course } from './types.js';
 
 export const DEFAULT_CALENDAR_PAST_DAYS = 7;
@@ -283,7 +283,9 @@ export async function listCalendar(options: CalendarQueryOptions = {}) {
     const targetCourse = options.courseId
       ? await resolveCourse(client, options.courseId)
       : null;
-    const knownCourses = targetCourse ? [targetCourse] : await cachedCourses();
+    const knownCourses = targetCourse
+      ? [targetCourse]
+      : (await getCachedOrLiveCourses(client)).courses;
     const requestUrl = calendarEventsUrl(client.baseUrl, startMs, endMs);
 
     const payload = await client.withSession(async () => {

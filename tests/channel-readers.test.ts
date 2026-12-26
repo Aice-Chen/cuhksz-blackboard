@@ -1346,3 +1346,314 @@ dwr.engine._remoteHandleCallback('0','0',{notifications:s0,errorMessage:null});`
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
+
+// ============================================================================
+// 5. Security & Boundary Regressions: configureDownloads Secret Redaction,
+//    No-Config Read-Only Isolation, Hop-by-Hop Redirect Blocking, Chunked PNG
+//    Mid-Stream Cutoff, WebDAV Keyword Path Allowlist, and Cold-Start Calendar
+// ============================================================================
+
+test('security regressions: configureDownloads redacts attachmentSecret, no-config read-only calls do not create config.json, 302->takeTest gets 0 hits, chunked oversized PNG aborts mid-stream without caching, WebDAV login/execute filenames allowed, and cold-start listCalendar resolves courseId', async () => {
+  // 1. No-config directory: signing/verifying attachmentRef must NOT create config.json on disk
+  const noCfgHome = path.join(temporary, 'no-config-readonly-home');
+  await fs.mkdir(noCfgHome, { recursive: true });
+  process.env.BB_SYNC_HOME = noCfgHome;
+  delete process.env.STORAGE_ENCRYPTION_SECRET;
+  store.getDataDir();
+
+  const sampleBase = 'https://bb.cuhk.edu.cn';
+  // Static WebDAV paths containing "login" / "execute" and submission download with "login_test.py" must be ALLOWED
+  const loginFolderUrl = `${sampleBase}/bbcswebdav/courses/CSC3002/login/spec.pdf`;
+  const executeFolderUrl = `${sampleBase}/bbcswebdav/courses/CIE6053/execute/lab.pdf`;
+  const submitDownloadUrl = `${sampleBase}/webapps/assignment/download?course_id=_18488_1&attempt_id=_90_1&file_id=_91_1&fileName=login_uploadAssignment_test.py`;
+  const mutatedDownloadUrl = `${sampleBase}/webapps/assignment/download?course_id=_18488_1&file_id=_91_1&action=delete`;
+  const unknownParamDownloadUrl = `${sampleBase}/webapps/assignment/download?course_id=_18488_1&file_id=_91_1&evil=1`;
+
+  assert.equal(remoteFiles.isAllowedAttachmentUrl(loginFolderUrl, sampleBase), true);
+  assert.equal(remoteFiles.isAllowedAttachmentUrl(executeFolderUrl, sampleBase), true);
+  assert.equal(remoteFiles.isAllowedAttachmentUrl(submitDownloadUrl, sampleBase), true);
+  assert.equal(remoteFiles.isAllowedAttachmentUrl(mutatedDownloadUrl, sampleBase), false);
+  assert.equal(remoteFiles.isAllowedAttachmentUrl(unknownParamDownloadUrl, sampleBase), false);
+
+  const memTok = await remoteFiles.signAttachmentRef(loginFolderUrl, sampleBase, {
+    courseId: '_18488_1',
+    fileName: 'spec.pdf',
+  });
+  const verifiedMem = await remoteFiles.verifyAttachmentRef(memTok, sampleBase);
+  assert.equal(verifiedMem.url, loginFolderUrl);
+  assert.equal(
+    await fs.stat(path.join(noCfgHome, 'config.json')).catch(() => null),
+    null,
+    'Read-only attachmentRef generation must NOT create config.json when absent',
+  );
+
+  // When configureDownloads creates config.json and subsequent calls persist attachmentSecret,
+  // configureDownloads() MUST NEVER return attachmentSecret, while previously issued tokens remain valid!
+  const dlDir = path.join(temporary, 'redacted-dl-root');
+  const firstPublicCfg = await api.configureDownloads(dlDir);
+  assert.equal('attachmentSecret' in (firstPublicCfg as any), false);
+
+  // Trigger persistence of attachmentSecret into existing config.json
+  const persistedVerify = await remoteFiles.verifyAttachmentRef(memTok, sampleBase);
+  assert.equal(persistedVerify.url, loginFolderUrl);
+  const rawOnDisk = await store.readJson<Record<string, unknown>>(
+    path.join(noCfgHome, 'config.json'),
+    {},
+  );
+  assert.equal(typeof rawOnDisk.attachmentSecret, 'string');
+  assert.equal((rawOnDisk.attachmentSecret as string).length, 64);
+
+  // Calling configureDownloads() again must preserve attachmentSecret on disk but strictly strip it from return value!
+  const secondPublicCfg = await api.configureDownloads(
+    undefined,
+    '_18488_1',
+    path.join(dlDir, 'CIE6053'),
+  );
+  assert.equal('attachmentSecret' in (secondPublicCfg as any), false);
+  assert.equal(
+    JSON.stringify(secondPublicCfg).includes(rawOnDisk.attachmentSecret as string),
+    false,
+    'configureDownloads() return value must never leak attachmentSecret',
+  );
+  const rawAfterUpdate = await store.readJson<Record<string, unknown>>(
+    path.join(noCfgHome, 'config.json'),
+    {},
+  );
+  assert.equal(rawAfterUpdate.attachmentSecret, rawOnDisk.attachmentSecret);
+
+  // 2. Live HTTP server for:
+  //    - 302 redirect from /bbcswebdav/xid-to-taketest -> /webapps/assessment/take/takeTest.jsp (MUST get 0 hits!)
+  //    - Chunked PNG without Content-Length exceeding maxImageBytes (64 KiB) cut mid-stream without writing ephemeral-cache
+  //    - Cold-start listCalendar without pre-existing courses.json resolving external calendarId -> native courseId
+  let takeTestHits = 0;
+  let bltiHits = 0;
+  let pngChunksWritten = 0;
+  const pngMagicHeader = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
+
+  const secServer = http.createServer(async (req, res) => {
+    const u = new URL(req.url!, `http://${req.headers.host}`);
+
+    if (u.pathname.startsWith('/webapps/portal/')) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`
+        <a href="/webapps/login/?action=logout">Logout</a>
+        <a href="/webapps/blackboard/execute/launcher?type=Course&id=_18488_1&url=">CIE605326104808: CIE6053: AI Chips</a>
+      `);
+      return;
+    }
+
+    if (u.pathname === '/webapps/assignment/uploadAssignment') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`
+        <a href="/webapps/login/?action=logout">Logout</a>
+        <h1 id="pageTitleText">Upload Assignment: Security Check</h1>
+        <div id="stepcontent1">
+          <li id="instructions"><div class="field">
+            <p>Check attachment</p>
+            <a href="/bbcswebdav/courses/CIE6053/login/spec.pdf">Spec.pdf</a>
+          </div></li>
+        </div>
+      `);
+      return;
+    }
+
+    if (u.pathname === '/webapps/calendar/calendarData/selectedCalendarEvents') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify([
+          {
+            id: 'cold-cal-1',
+            itemSourceId: '_114956_1',
+            calendarId: 'CIE605326104808',
+            calendarName: 'CIE605326104808: CIE6053: AI Chips',
+            title: 'Cold Start Mapped Event',
+            startDate: '2026-12-20T08:00:00.000Z',
+            endDate: '2026-12-20T09:00:00.000Z',
+            eventType: 'Course',
+            location: 'RA201',
+          },
+        ]),
+      );
+      return;
+    }
+
+    if (u.pathname === '/bbcswebdav/xid-redirect-taketest') {
+      res.writeHead(302, {
+        location: '/webapps/assessment/take/takeTest.jsp?course_id=_18488_1&content_id=_99_1',
+      });
+      res.end();
+      return;
+    }
+    if (u.pathname.startsWith('/webapps/assessment/take/takeTest.jsp')) {
+      takeTestHits++;
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('SIDE EFFECT EXECUTED');
+      return;
+    }
+
+    if (u.pathname === '/bbcswebdav/xid-redirect-blti') {
+      res.writeHead(302, {
+        location: '/webapps/blackboard/execute/blti/launchPlacement?blti_placement_id=_68_1',
+      });
+      res.end();
+      return;
+    }
+    if (u.pathname.startsWith('/webapps/blackboard/execute/blti/')) {
+      bltiHits++;
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('BLTI EXECUTED');
+      return;
+    }
+
+    // Chunked oversized PNG stream: HEAD omits Content-Length; GET streams 32 chunks x 16 KiB (512 KiB)
+    // With maxImageBytes = 48 KiB (and default maxDocumentBytes = 40 MiB), stream MUST abort right after > 48 KiB!
+    if (u.pathname === '/bbcswebdav/xid-chunked-oversized-png') {
+      if (req.method === 'HEAD') {
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          etag: '"chunked-png-etag"',
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'transfer-encoding': 'chunked',
+        etag: '"chunked-png-etag"',
+      });
+      let aborted = false;
+      req.on('close', () => {
+        aborted = true;
+      });
+      const payloadChunk = Buffer.alloc(16 * 1024, 0xaa);
+      pngMagicHeader.copy(payloadChunk, 0);
+
+      for (let i = 0; i < 32; i++) {
+        if (aborted || res.destroyed) {
+          break;
+        }
+        pngChunksWritten++;
+        res.write(i === 0 ? payloadChunk : Buffer.alloc(16 * 1024, 0xbb));
+        await new Promise(r => setTimeout(r, 15));
+      }
+      if (!res.destroyed) {
+        res.end();
+      }
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>(resolve => secServer.listen(0, '127.0.0.1', resolve));
+  const secBase = `http://127.0.0.1:${(secServer.address() as any).port}`;
+
+  const coldHome = path.join(temporary, 'cold-start-sec-home');
+  process.env.BB_SYNC_HOME = coldHome;
+  store.getDataDir();
+  await store.writeJson(path.join(coldHome, 'config.json'), {
+    baseUrl: secBase,
+    downloadRoot: path.join(temporary, 'cold-dl'),
+    courseDirectories: {},
+    browserChannel: 'msedge',
+  });
+  await store.writeJson(path.join(coldHome, 'storage-state.json'), {
+    cookies: [
+      {
+        name: 's_session_id',
+        value: 'sec-session',
+        domain: '127.0.0.1',
+        path: '/',
+        expires: -1,
+        httpOnly: true,
+        secure: false,
+        sameSite: 'Lax',
+      },
+    ],
+    origins: [],
+  });
+
+  try {
+    // Cold-start listCalendar (no courses.json on disk yet!) resolves external CIE605326104808 -> _18488_1
+    assert.equal(await fs.stat(path.join(coldHome, 'courses.json')).catch(() => null), null);
+    const coldCal = await calendar.listCalendar({
+      start: '2026-12-01T00:00:00Z',
+      end: '2026-12-31T23:59:59Z',
+    });
+    assert.equal(coldCal.events.length, 1);
+    assert.equal(coldCal.events[0].courseId, '_18488_1');
+
+    // getAssignment + configureDownloads() integration: secret persisted on disk, zero leakage in return object
+    const secAssign = await courseReaders.getAssignment('CIE6053', '_88_1');
+    assert.ok(secAssign.assignment.links[0].attachmentRef?.startsWith('att1.'));
+    const pubCfg = await api.configureDownloads();
+    assert.deepEqual(Object.keys(pubCfg).sort(), [
+      'baseUrl',
+      'browserChannel',
+      'courseDirectories',
+      'downloadRoot',
+    ]);
+    assert.equal('attachmentSecret' in (pubCfg as any), false);
+
+    // Same-origin 302 -> takeTest and 302 -> blti MUST be blocked BEFORE requesting the redirect target (0 hits!)
+    const redirectTakeTestRef = await remoteFiles.signAttachmentRef(
+      `${secBase}/bbcswebdav/xid-redirect-taketest`,
+      secBase,
+    );
+    await assert.rejects(
+      remoteFiles.readRemoteFileContent({ attachmentRef: redirectTakeTestRef }),
+      /白名单|阻断/,
+    );
+    assert.equal(takeTestHits, 0, 'takeTest redirect target must receive ZERO HTTP requests');
+
+    const redirectBltiRef = await remoteFiles.signAttachmentRef(
+      `${secBase}/bbcswebdav/xid-redirect-blti`,
+      secBase,
+    );
+    await assert.rejects(
+      remoteFiles.readRemoteFileContent({ attachmentRef: redirectBltiRef }),
+      /白名单|阻断/,
+    );
+    assert.equal(bltiHits, 0, 'BLTI redirect target must receive ZERO HTTP requests');
+
+    // Chunked oversized PNG without Content-Length + extensionless xid + application/octet-stream:
+    // Magic bytes identify PNG in chunk 1, tighten cap to maxImageBytes (48 KiB), abort mid-stream, and write ZERO cache files!
+    const chunkedPngRef = await remoteFiles.signAttachmentRef(
+      `${secBase}/bbcswebdav/xid-chunked-oversized-png`,
+      secBase,
+    );
+    const pngLimitResult = await remoteFiles.readRemoteFileContent({
+      attachmentRef: chunkedPngRef,
+      maxImageBytes: 48 * 1024,
+      maxDocumentBytes: 40 * 1024 * 1024,
+    });
+    assert.equal(pngLimitResult.ok, false);
+    assert.equal('exceededLimit' in pngLimitResult && pngLimitResult.exceededLimit, true);
+    if (!pngLimitResult.ok && 'exceededLimit' in pngLimitResult) {
+      assert.equal(pngLimitResult.errorCode, 'FILE_TOO_LARGE');
+      assert.equal(pngLimitResult.detectedFormat, 'image');
+      assert.equal(pngLimitResult.limitBytes, 48 * 1024);
+    }
+    assert.ok(
+      pngChunksWritten < 16,
+      `Expected chunked PNG stream to abort well before all 32 chunks (actual chunks written: ${pngChunksWritten})`,
+    );
+
+    const coldCacheDir = path.join(coldHome, 'ephemeral-cache');
+    const cachedBins = (await fs.readdir(coldCacheDir).catch(() => [] as string[])).filter(f =>
+      f.endsWith('.bin'),
+    );
+    assert.equal(
+      cachedBins.length,
+      0,
+      'Oversized chunked PNG must NEVER be written into ephemeral-cache',
+    );
+  } finally {
+    secServer.closeAllConnections();
+    await new Promise<void>(resolve => secServer.close(() => resolve()));
+  }
+});

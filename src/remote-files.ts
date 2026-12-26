@@ -3,13 +3,16 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { Blackboard, cachedCatalog, cachedCourses, looksLikeLogin } from './blackboard.js';
 import { matchCourses, resolveCourse } from './api.js';
-import { bootId, config, getDataDir, hash, readJson, writeJson } from './store.js';
+import { extractDispositionFileName } from './http.js';
+import { nativeId } from './native.js';
+import { bootId, getDataDir, hash, readJson, writeJson } from './store.js';
 import { withSerial } from './concurrency.js';
 import {
   checkFileSizeLimit,
   detectFileFormat,
   extractFileContent,
   resolveSizeLimitBytes,
+  type DetectedFileFormat,
   type ExtractFileOptions,
   type FileExtractionResult,
 } from './file-reader.js';
@@ -18,10 +21,16 @@ import { LoginRequired, type Catalog, type Course, type ProbedFileMetadata } fro
 export const EPHEMERAL_CACHE_MAX_BYTES = 200 * 1024 * 1024; // 200 MiB
 
 const ATTACHMENT_TOKEN_PREFIX = 'att1';
-const FORBIDDEN_PATH_PATTERN =
-  /(?:takeTest|launchAssessment|uploadAssignment|blti|launchPlacement|dwr_open|\.dwr\b|\/login\b|\/logout\b|\/execute\/)/i;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const ALLOWED_ASSIGNMENT_DOWNLOAD_KEYS = new Set([
+  'course_id',
+  'attempt_id',
+  'file_id',
+  'fileName',
+  'content_id',
+]);
 
-const memorySecretCache = new Map<string, string>();
+const memorySecretCache = new Map<string, { secret: string; persisted: boolean }>();
 
 export interface AttachmentRefClaims {
   v: 1;
@@ -86,6 +95,13 @@ export interface ReadRemoteFileOptions extends Omit<ExtractFileOptions, 'fileNam
   maxCacheBytes?: number;
 }
 
+function isLoginUrlTarget(url: URL, baseUrl: string): boolean {
+  return (
+    /\/webapps\/login|\/cas\/login|\/adfs\//i.test(url.pathname + url.search) ||
+    looksLikeLogin('', url.href, baseUrl)
+  );
+}
+
 export function isAllowedAttachmentUrl(targetUrl: string, baseUrl: string): boolean {
   let u: URL;
   let base: URL;
@@ -116,6 +132,7 @@ export function isAllowedAttachmentUrl(targetUrl: string, baseUrl: string): bool
   if (decodedPath.includes('\\') || decodedPath.includes('\0')) {
     return false;
   }
+
   for (const segment of u.pathname.split('/')) {
     if (!segment) {
       continue;
@@ -131,10 +148,7 @@ export function isAllowedAttachmentUrl(targetUrl: string, baseUrl: string): bool
     }
   }
 
-  if (FORBIDDEN_PATH_PATTERN.test(decodedPath) || FORBIDDEN_PATH_PATTERN.test(u.search)) {
-    return false;
-  }
-
+  // 1. Static file storage trees outside /webapps/ (WebDAV & Content System files)
   if (
     /^\/bbcswebdav\/.+/i.test(decodedPath) ||
     /^\/cs\/files\/.+/i.test(decodedPath) ||
@@ -143,12 +157,22 @@ export function isAllowedAttachmentUrl(targetUrl: string, baseUrl: string): bool
     return true;
   }
 
-  if (/^\/webapps\/assignment\/download$/i.test(decodedPath)) {
-    return (
-      u.searchParams.has('course_id') &&
-      u.searchParams.has('file_id') &&
-      !u.searchParams.has('action')
-    );
+  // 2. Under /webapps/, strictly allow only the exact read-only submission file download endpoint
+  //    with an explicit query-parameter key allowlist (prevents action=... mutations while allowing arbitrary fileName values).
+  if (decodedPath === '/webapps/assignment/download') {
+    for (const paramKey of u.searchParams.keys()) {
+      if (!ALLOWED_ASSIGNMENT_DOWNLOAD_KEYS.has(paramKey)) {
+        return false;
+      }
+    }
+    for (const singleKey of ['course_id', 'attempt_id', 'file_id', 'fileName', 'content_id']) {
+      if (u.searchParams.getAll(singleKey).length > 1) {
+        return false;
+      }
+    }
+    const courseId = u.searchParams.get('course_id') || '';
+    const fileId = u.searchParams.get('file_id') || '';
+    return nativeId.test(courseId) && fileId.trim().length > 0;
   }
 
   return false;
@@ -169,34 +193,44 @@ async function getAttachmentHmacKey(): Promise<Buffer> {
 
   const dir = getDataDir();
   const cfgPath = path.join(dir, 'config.json');
-  const cachedHex = memorySecretCache.get(dir);
-  if (cachedHex) {
-    const exists = await fs.stat(cfgPath).then(
+  const cached = memorySecretCache.get(dir);
+  if (cached) {
+    const cfgExists = await fs.stat(cfgPath).then(
       () => true,
       () => false,
     );
-    if (exists) {
-      return deriveHmacKey(`local:${cachedHex}`);
+    if (cached.persisted && cfgExists) {
+      return deriveHmacKey(`local:${cached.secret}`);
     }
-    memorySecretCache.delete(dir);
+    if (!cached.persisted && !cfgExists) {
+      return deriveHmacKey(`local:${cached.secret}`);
+    }
   }
 
   return withSerial(`attachment-secret:${dir}`, async () => {
     const rawCfg = await readJson<Record<string, unknown> | undefined>(cfgPath, undefined);
-    const existing = rawCfg?.attachmentSecret;
+    if (rawCfg === undefined) {
+      // Do not create config.json on read-only operations when it does not exist on disk yet.
+      const memExisting = memorySecretCache.get(dir);
+      const secret = memExisting?.secret ?? crypto.randomBytes(32).toString('hex');
+      memorySecretCache.set(dir, { secret, persisted: false });
+      return deriveHmacKey(`local:${secret}`);
+    }
+
+    const existing = rawCfg.attachmentSecret;
     if (typeof existing === 'string' && /^[0-9a-f]{64}$/i.test(existing)) {
-      memorySecretCache.set(dir, existing);
+      memorySecretCache.set(dir, { secret: existing, persisted: true });
       return deriveHmacKey(`local:${existing}`);
     }
 
-    const generated = crypto.randomBytes(32).toString('hex');
-    const baseCfg = await config();
+    // Reuse in-memory secret if tokens were issued earlier in this process before config.json existed.
+    const memExisting = memorySecretCache.get(dir);
+    const generated = memExisting?.secret ?? crypto.randomBytes(32).toString('hex');
     await writeJson(cfgPath, {
-      ...baseCfg,
-      ...(rawCfg ?? {}),
+      ...rawCfg,
       attachmentSecret: generated,
     });
-    memorySecretCache.set(dir, generated);
+    memorySecretCache.set(dir, { secret: generated, persisted: true });
     return deriveHmacKey(`local:${generated}`);
   });
 }
@@ -289,6 +323,158 @@ export async function verifyAttachmentRef(
     ...(typeof claims.c === 'string' ? { courseId: claims.c } : {}),
     ...(typeof claims.n === 'string' ? { fileName: claims.n } : {}),
   };
+}
+
+function extractUrlPathFileName(targetUrl: string): string | null {
+  try {
+    const u = new URL(targetUrl);
+    const segments = u.pathname.split('/').filter(Boolean);
+    if (segments.length === 0) {
+      return null;
+    }
+    const last = segments[segments.length - 1];
+    try {
+      return decodeURIComponent(last).normalize('NFC').trim() || null;
+    } catch {
+      return last.normalize('NFC').trim() || null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+function parseSizeFromProbeHeaders(status: number, headers: Headers): number | null {
+  if (status === 206 || status === 416) {
+    const contentRange = headers.get('content-range');
+    const totalMatch = contentRange?.match(/\bbytes\s+(?:\d+-\d+|\*)\/(\d+)\b/i);
+    if (totalMatch) {
+      const total = Number(totalMatch[1]);
+      return Number.isSafeInteger(total) && total >= 0 ? total : null;
+    }
+  }
+  if (headers.get('content-encoding')) {
+    return null;
+  }
+  const contentLength = headers.get('content-length');
+  if (!contentLength || !/^\d+$/.test(contentLength.trim())) {
+    return null;
+  }
+  const parsed = Number(contentLength.trim());
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+/**
+ * Hop-by-hop pre-flight metadata probe that strictly validates every redirect target against
+ * isLoginUrlTarget and isAllowedAttachmentUrl BEFORE issuing any HEAD or Range request to that hop.
+ */
+async function probeAllowedAttachment(
+  client: Blackboard,
+  initialTargetUrl: string,
+  options: { maxRedirects?: number; timeoutMs?: number } = {},
+): Promise<ProbedFileMetadata> {
+  const maxRedirects = options.maxRedirects ?? 10;
+  const timeoutMs = options.timeoutMs ?? 20_000;
+
+  return client.withSession(async () => {
+    const deadline = Date.now() + timeoutMs;
+    const initialUrl = new URL(initialTargetUrl, client.baseUrl);
+    let currentUrl = initialUrl;
+    let redirected = false;
+
+    for (let hop = 0; ; hop++) {
+      if (isLoginUrlTarget(currentUrl, client.baseUrl)) {
+        throw new LoginRequired();
+      }
+      if (!isAllowedAttachmentUrl(currentUrl.href, client.baseUrl)) {
+        throw new Error('文件探测目标不在允许的同源只读附件白名单内，已在请求前阻断。');
+      }
+
+      const remainingMs = Math.max(1, deadline - Date.now());
+      if (Date.now() >= deadline) {
+        throw new Error('探测文件元数据超时。');
+      }
+
+      const headRes = await client.http.requestSingleHop(currentUrl.href, {
+        method: 'HEAD',
+        timeout: remainingMs,
+      });
+      let status = headRes.status();
+      let responseHeaders = headRes.rawHeaders();
+      await headRes.dispose();
+
+      if (status === 405 || status === 501) {
+        const rangeRemainingMs = Math.max(1, deadline - Date.now());
+        if (Date.now() >= deadline) {
+          throw new Error('探测文件元数据超时。');
+        }
+        const rangeAbort = new AbortController();
+        const rangeRes = await client.http.getStream(currentUrl.href, {
+          maxRedirects: 0,
+          timeout: rangeRemainingMs,
+          headers: { Range: 'bytes=0-0' },
+          signal: rangeAbort.signal,
+        });
+        status = rangeRes.status;
+        responseHeaders = rangeRes.headers;
+        if (status === 200 || REDIRECT_STATUSES.has(status)) {
+          // Server ignored Range and started streaming body (or returned redirect); abort socket first so cancel never blocks.
+          rangeAbort.abort();
+        }
+        await rangeRes.cancel();
+      }
+
+      if (REDIRECT_STATUSES.has(status)) {
+        const location = responseHeaders.get('location');
+        if (!location) {
+          throw new Error('文件探测重定向缺少 Location 目标。');
+        }
+        if (hop >= maxRedirects) {
+          throw new Error(`文件探测重定向次数超过上限（${maxRedirects} 跳）。`);
+        }
+        const nextUrl = new URL(location, currentUrl);
+        if (isLoginUrlTarget(nextUrl, client.baseUrl)) {
+          throw new LoginRequired();
+        }
+        if (!isAllowedAttachmentUrl(nextUrl.href, client.baseUrl)) {
+          throw new Error('文件地址重定向到非只读附件白名单路径，已在跟随前阻断。');
+        }
+        redirected = true;
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      if (status === 401) {
+        throw new LoginRequired();
+      }
+      if (status === 403) {
+        throw new Error('服务器拒绝访问该文件（HTTP 403）。');
+      }
+      if (status !== 200 && status !== 206 && status !== 416) {
+        throw new Error(`探测文件元数据失败（HTTP ${status}）。`);
+      }
+
+      const rawMime = responseHeaders.get('content-type');
+      const mimeType = rawMime ? rawMime.split(';')[0].trim().toLowerCase() || null : null;
+      const fileName =
+        extractDispositionFileName(responseHeaders.get('content-disposition')) ??
+        extractUrlPathFileName(currentUrl.href);
+      const sizeBytes = parseSizeFromProbeHeaders(status, responseHeaders);
+      const etag = responseHeaders.get('etag') || null;
+      const lastModified = responseHeaders.get('last-modified') || null;
+
+      client.markValid();
+      return {
+        url: initialUrl.href,
+        finalUrl: currentUrl.href,
+        redirected,
+        fileName,
+        mimeType,
+        sizeBytes,
+        etag,
+        lastModified,
+      };
+    }
+  });
 }
 
 interface EphemeralCacheEntryMeta {
@@ -404,7 +590,6 @@ async function evictEphemeralCacheLocked(
     });
   }
 
-  // Clean orphan .bin files that have no .meta.json
   for (const entry of entries) {
     if (entry.isFile() && entry.name.endsWith('.bin')) {
       const entryKey = entry.name.slice(0, -'.bin'.length);
@@ -570,11 +755,8 @@ export async function readRemoteFileContent(
       throw new Error('目标文件地址不在允许的同源只读附件白名单内。');
     }
 
-    // 1. Pre-flight 302 + HEAD metadata probe (never downloads full body)
-    const probed: ProbedFileMetadata = await client.probeFile(targetUrl);
-    if (!isAllowedAttachmentUrl(probed.finalUrl, client.baseUrl)) {
-      throw new Error('文件重定向目标不在允许的同源只读附件白名单内。');
-    }
+    // 1. Hop-by-hop guarded 302 + HEAD metadata probe (validates allowlist BEFORE requesting each hop)
+    const probed: ProbedFileMetadata = await probeAllowedAttachment(client, targetUrl);
 
     const effectiveFileName = chooseEffectiveFileName(probed.fileName, hintFileName);
     const effectiveMimeType = probed.mimeType ?? undefined;
@@ -623,6 +805,7 @@ export async function readRemoteFileContent(
 
     const headValidatorMatchesCache =
       existingCache !== null &&
+      existingCache.meta.finalUrl === probed.finalUrl &&
       ((Boolean(probed.etag) &&
         Boolean(existingCache.meta.etag) &&
         probed.etag === existingCache.meta.etag) ||
@@ -644,7 +827,7 @@ export async function readRemoteFileContent(
       }
     }
 
-    const hardStreamCap = Math.max(
+    const initialMaxStreamCap = Math.max(
       resolveSizeLimitBytes('pdf', options),
       resolveSizeLimitBytes('image', options),
     );
@@ -652,7 +835,7 @@ export async function readRemoteFileContent(
     if (!fileBuffer) {
       const downloadOutcome = await client.withSession(async () => {
         const conditionalHeaders: Record<string, string> = {};
-        if (existingCache) {
+        if (existingCache && existingCache.meta.finalUrl === probed.finalUrl) {
           if (existingCache.meta.etag) {
             conditionalHeaders['If-None-Match'] = existingCache.meta.etag;
           } else if (existingCache.meta.lastModified) {
@@ -661,26 +844,33 @@ export async function readRemoteFileContent(
         }
 
         const baseOrigin = new URL(client.baseUrl).origin;
+        const streamAbort = new AbortController();
         const streamRes = await client.http.getStream(targetUrl, {
           headers: conditionalHeaders,
           maxRedirects: 10,
           timeout: 120_000,
+          signal: streamAbort.signal,
           requireRedirectLocation: true,
           beforeRedirect: nextUrl => {
-            if (/\/webapps\/login|\/cas\/login|\/adfs\//i.test(nextUrl.pathname + nextUrl.search)) {
+            if (isLoginUrlTarget(nextUrl, client.baseUrl)) {
               throw new LoginRequired();
             }
-            if (nextUrl.origin !== baseOrigin || !isAllowedAttachmentUrl(nextUrl.href, client.baseUrl)) {
+            if (
+              nextUrl.origin !== baseOrigin ||
+              !isAllowedAttachmentUrl(nextUrl.href, client.baseUrl)
+            ) {
               throw new Error('文件下载跳转到不允许的地址，已中止读取。');
             }
           },
         });
 
         if (streamRes.status === 401) {
+          streamAbort.abort();
           await streamRes.cancel();
           throw new LoginRequired();
         }
         if (streamRes.status === 403) {
+          streamAbort.abort();
           await streamRes.cancel();
           throw new Error('服务器拒绝访问该文件（HTTP 403）。');
         }
@@ -698,6 +888,7 @@ export async function readRemoteFileContent(
           throw new Error('远端返回 304 Not Modified，但临时缓存已失效，请重试。');
         }
         if (!streamRes.ok || !streamRes.stream) {
+          streamAbort.abort();
           await streamRes.cancel();
           throw new Error(`读取远程文件失败（HTTP ${streamRes.status}）。`);
         }
@@ -706,6 +897,12 @@ export async function readRemoteFileContent(
         const respMime = respMimeRaw ? respMimeRaw.split(';')[0].trim().toLowerCase() || null : null;
         const respEtag = streamRes.headers.get('etag') || finalEtag;
         const respLastModified = streamRes.headers.get('last-modified') || finalLastModified;
+
+        // Tighten byte cap dynamically as soon as header Magic Bytes (>= 16 bytes) reveal the real format
+        // (e.g., tightening from 40 MiB down to 5 MiB immediately when PNG/JPEG/GIF/WebP signature arrives).
+        let activeStreamCap = initialMaxStreamCap;
+        let sniffedFormat: DetectedFileFormat | null = null;
+        let headerSample = Buffer.alloc(0);
 
         const chunks: Buffer[] = [];
         let totalRead = 0;
@@ -718,17 +915,30 @@ export async function readRemoteFileContent(
             }
             const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
             totalRead += chunk.length;
-            if (totalRead > hardStreamCap) {
-              await reader.cancel().catch(() => {});
-              const headSample = Buffer.concat(
-                chunks,
-                Math.min(65_536, totalRead - chunk.length),
-              );
-              const detected = detectFileFormat({
-                data: headSample.length > 0 ? headSample : chunk.subarray(0, Math.min(65_536, chunk.length)),
+
+            if (headerSample.length < 4096) {
+              const take = Math.min(chunk.length, 4096 - headerSample.length);
+              headerSample = Buffer.concat([headerSample, chunk.subarray(0, take)]);
+            }
+            if (sniffedFormat === null && headerSample.length >= 16) {
+              sniffedFormat = detectFileFormat({
+                data: headerSample,
                 fileName: effectiveFileName,
                 mimeType: respMime ?? effectiveMimeType,
               });
+              activeStreamCap = resolveSizeLimitBytes(sniffedFormat, options);
+            }
+
+            if (totalRead > activeStreamCap) {
+              streamAbort.abort();
+              await reader.cancel().catch(() => {});
+              const detected =
+                sniffedFormat ??
+                detectFileFormat({
+                  data: headerSample,
+                  fileName: effectiveFileName,
+                  mimeType: respMime ?? effectiveMimeType,
+                });
               const exceeded = checkFileSizeLimit({
                 sizeBytes: totalRead,
                 fileName: effectiveFileName,
@@ -759,12 +969,39 @@ export async function readRemoteFileContent(
         const headText = fullBuf.subarray(0, Math.min(fullBuf.length, 32_768)).toString('utf8');
         if (
           looksLikeLogin(headText, streamRes.url, client.baseUrl) ||
-          (/type\s*=\s*["']password["']/i.test(headText) && (respMime === 'text/html' || !respMime))
+          (/type\s*=\s*["']password["']/i.test(headText) &&
+            (respMime === 'text/html' || !respMime))
         ) {
           throw new LoginRequired();
         }
         if (respMime === 'text/html' && !/\.html?$/i.test(effectiveFileName)) {
           throw new Error('文件链接返回了 HTML 页面而非目标附件，已拒绝解析。');
+        }
+
+        // Final format + size verification before writing to ephemeral-cache
+        const verifiedFormat = detectFileFormat({
+          data: fullBuf,
+          fileName: effectiveFileName,
+          mimeType: respMime ?? effectiveMimeType,
+        });
+        const postDownloadExceeded = checkFileSizeLimit({
+          sizeBytes: fullBuf.length,
+          fileName: effectiveFileName,
+          mimeType: respMime ?? effectiveMimeType,
+          detectedFormat: verifiedFormat,
+          maxBytes: options.maxBytes,
+          maxDocumentBytes: options.maxDocumentBytes,
+          maxImageBytes: options.maxImageBytes,
+        });
+        if (postDownloadExceeded) {
+          return {
+            kind: 'too_large' as const,
+            exceeded: postDownloadExceeded,
+            mimeType: respMime,
+            etag: respEtag,
+            lastModified: respLastModified,
+            url: streamRes.url,
+          };
         }
 
         client.markValid();

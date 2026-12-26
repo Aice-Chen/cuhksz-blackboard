@@ -341,7 +341,13 @@ export async function getResource(
   };
 }
 
-export async function configureDownloads(root?: string, courseId?: string, directory?: string) {
+export async function configureDownloads(
+  root?: string,
+  courseId?: string,
+  directory?: string,
+): Promise<import('./types.js').Config> {
+  const cfgPath = path.join(getDataDir(), 'config.json');
+  const existingDisk = await readJson<Record<string, unknown> | undefined>(cfgPath, undefined);
   const cfg = await config();
   if (root) {
     if (!path.isAbsolute(root)) {
@@ -355,6 +361,15 @@ export async function configureDownloads(root?: string, courseId?: string, direc
     }
     cfg.courseDirectories[courseId] = path.resolve(directory);
   }
-  await writeJson(path.join(getDataDir(), 'config.json'), cfg);
-  return cfg;
+  const publicConfig: import('./types.js').Config = {
+    baseUrl: cfg.baseUrl,
+    downloadRoot: cfg.downloadRoot,
+    courseDirectories: cfg.courseDirectories,
+    browserChannel: cfg.browserChannel,
+  };
+  await writeJson(cfgPath, {
+    ...(existingDisk ?? {}),
+    ...publicConfig,
+  });
+  return publicConfig;
 }
