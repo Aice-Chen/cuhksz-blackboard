@@ -68,15 +68,15 @@ jobs:
           push: false
           platforms: linux/amd64
           tags: |
-            cuhksz-blackboard:test
-            ghcr.io/aice-chen/cuhksz-blackboard:${{ github.ref_name }}
+            cuhksz-blackboard-bridge:test
+            ghcr.io/aice-chen/cuhksz-blackboard-bridge:${{ github.ref_name }}
           labels: |
-            org.opencontainers.image.source=https://github.com/Aice-Chen/cuhksz-blackboard
+            org.opencontainers.image.source=https://github.com/Aice-Chen/cuhksz-blackboard-bridge
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ github.ref_name }}
 
       - name: Verify hardened container runtime and OAuth discovery endpoints
-        run: node scripts/smoke-container.mjs cuhksz-blackboard:test
+        run: node scripts/smoke-container.mjs cuhksz-blackboard-bridge:test
 
       - name: Push verified image to GHCR
-        run: docker push ghcr.io/aice-chen/cuhksz-blackboard:${{ github.ref_name }}
+        run: docker push ghcr.io/aice-chen/cuhksz-blackboard-bridge:${{ github.ref_name }}

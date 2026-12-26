@@ -52,7 +52,7 @@ export const DEFAULT_SERVER_PORT = 8000;
 export const DEFAULT_MAX_SESSION_PAYLOAD_BYTES = 64 * 1024;
 export const DEFAULT_HEALTHCHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export const ROOT_BANNER_TEXT =
-  'CUHKSZ Blackboard MCP. Connect using /mcp with GitHub OAuth.';
+  'CUHKSZ BlackBoard Bridge MCP. Connect using /mcp with GitHub OAuth.';
 
 export interface HttpServerAppOptions extends OwnerGitHubOAuthOptions {
   createMcpServer?: () => McpServer;
@@ -444,7 +444,7 @@ export function createHttpApp(options: HttpServerAppOptions = {}) {
       issuerUrl,
       resourceServerUrl,
       scopesSupported: ['read:user'],
-      resourceName: 'CUHKSZ Blackboard MCP',
+      resourceName: 'CUHKSZ BlackBoard Bridge',
       clientRegistrationOptions: {
         clientSecretExpirySeconds: 0,
         ...(options.rateLimit === false ? { rateLimit: false } : {}),
@@ -470,7 +470,7 @@ export function createHttpApp(options: HttpServerAppOptions = {}) {
     resource: resourceServerUrl.href,
     authorization_servers: [oauthMetadata.issuer],
     scopes_supported: ['read:user'],
-    resource_name: 'CUHKSZ Blackboard MCP',
+    resource_name: 'CUHKSZ BlackBoard Bridge',
   };
   app.use('/.well-known/oauth-protected-resource', metadataHandler(protectedResourceMetadata));
 

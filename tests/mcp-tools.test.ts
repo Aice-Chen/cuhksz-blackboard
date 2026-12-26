@@ -587,7 +587,7 @@ test('mode: server exposes exact 12 read-only channel tools, omits finish_login 
       const conn = await connectInMemoryMcp('server');
       try {
         assert.equal(conn.client.getServerVersion()?.version, MCP_SERVER_VERSION);
-        assert.equal(MCP_SERVER_VERSION, '0.2.2');
+        assert.equal(MCP_SERVER_VERSION, '0.2.3');
 
         const listed = await conn.client.listTools();
         // Default createMcpServer() with no explicit mode must also resolve 'server' from BB_RUNTIME_MODE=server
@@ -1342,7 +1342,7 @@ test('standalone build/server/server.mjs HTTP /mcp end-to-end: 12 tools, PDF pag
     );
     await mcpClient.connect(transport);
 
-    assert.equal(mcpClient.getServerVersion()?.version, '0.2.2');
+    assert.equal(mcpClient.getServerVersion()?.version, '0.2.3');
     const httpTools = (await mcpClient.listTools()).tools.map(t => t.name).sort();
     assert.deepEqual(httpTools, EXPECTED_SERVER_TOOLS);
 

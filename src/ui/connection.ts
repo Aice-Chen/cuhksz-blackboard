@@ -2,7 +2,7 @@ import { App, applyDocumentTheme, applyHostStyleVariables, type McpUiHostContext
 
 type Login = { status: string; message?: string; error?: string };
 type Snapshot = { login?: Login; connection?: string; authenticated?: boolean; message?: string; savedAt?: string | null; site?: string };
-const app = new App({ name: 'Blackboard 账户连接', version: '0.2.2' });
+const app = new App({ name: 'Blackboard 账户连接', version: '0.2.3' });
 const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const connect = el<HTMLButtonElement>('connect');
 const refreshButton = el<HTMLButtonElement>('refresh');

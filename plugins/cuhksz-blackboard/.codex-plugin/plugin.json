@@ -1,11 +1,11 @@
 {
   "name": "cuhksz-blackboard",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Read CUHKSZ Blackboard courses, menus, Content, files, announcements, To Do, assignments, grades and calendar; incrementally download course materials locally.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
-    "displayName": "CUHKSZ Blackboard",
+    "displayName": "CUHKSZ BlackBoard Bridge",
     "shortDescription": "读取课程信息、课件、成绩、日程与公告，增量下载课件",
     "longDescription": "发现课程原生入口，按需读取 Content 全文、托管课件与附件内容、公告、原生 To Do、作业详情、成绩与日历，增量同步课件到本地目录。登录跨聊天复用。",
     "developerName": "Local user",

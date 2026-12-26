@@ -1,16 +1,16 @@
-# CUHKSZ Blackboard 工程交接与架构记录
+# CUHKSZ BlackBoard Bridge 工程交接与架构记录
 
 更新日期：2026-12-26（Asia/Singapore，UTC+08:00）。
 
 ## 1. 当前版本与基线范围
 
-- 应用仓库：`https://github.com/Aice-Chen/cuhksz-blackboard`（私有）。
+- 应用仓库：`https://github.com/Aice-Chen/cuhksz-blackboard-bridge`。
 - 本机开发目录：`E:\Project\Dev\BBContentDownload`。
-- 当前版本：**`0.2.2`（本地 stdio MCP / CLI / 账户面板 + 远程无状态 Streamable HTTP MCP / GitHub Owner OAuth 2.1 / 会话安全推送与多阶段容器构建）**。
+- 当前版本：**`0.2.3`（本地 stdio MCP / CLI / 账户面板 + 远程无状态 Streamable HTTP MCP / GitHub Owner OAuth 2.1 / 会话安全推送与多阶段容器构建）**。
 - 演进关系：在 `v0.1.8` 本地插件基线上，完成了纯 Node 原生 HTTP 会话栈替换、只读信息通道扩展（成绩单、日历、远程文件按需解析、富文本与课程元数据增强）、双模 MCP 工具隔离、OAuth 2.1 认证网关及容器化打包，同时保持既有资源 ID、本地下载目录与下载收据格式兼容。
 - 职责边界：本仓库管理应用源码、单元与协议集成测试、插件与服务端构建脚本及 `Dockerfile`；VPS 编排配置（Compose、Caddy、密钥模板、备份排除项与上线流程）统一由 [Aice-Chen/Server-ops](https://github.com/Aice-Chen/Server-ops) 管理。
 
-## 2. 代码地图（`0.2.2`）
+## 2. 代码地图（`0.2.3`）
 
 | 文件 | 职责与关键约束 |
 |---|---|
@@ -80,14 +80,14 @@
 
 1. **镜像构建与分发**：
    - `Dockerfile` 使用固定摘要的 `node:22-bookworm-slim` 多阶段构建，仅将编译后的 `build/server/server.mjs` 复制入运行镜像，以 `10001:10001`（`mcp`）非 root 用户运行。
-   - `.github/workflows/release.yml` 在每次提交与 Pull Request 时执行离线 `check`、`test`、`build` 与 `smoke-connection.mjs`；推送 `v*` 标签时通过固定 commit SHA 的 Buildx Action 构建 `linux/amd64` 镜像，先由 `scripts/smoke-container.mjs` 在只读根文件系统、丢弃全部 Linux Capabilities 的硬化容器内完成 `/health`（`200 ok`）、匿名 `/mcp`（`401` 含 `resource_metadata`）与三处 OAuth 元数据端点（`200`）验收，通过后再推送至 `ghcr.io/aice-chen/cuhksz-blackboard:<tag>`。
+   - `.github/workflows/release.yml` 在每次提交与 Pull Request 时执行离线 `check`、`test`、`build` 与 `smoke-connection.mjs`；推送 `v*` 标签时通过固定 commit SHA 的 Buildx Action 构建 `linux/amd64` 镜像，先由 `scripts/smoke-container.mjs` 在只读根文件系统、丢弃全部 Linux Capabilities 的硬化容器内完成 `/health`（`200 ok`）、匿名 `/mcp`（`401` 含 `resource_metadata`）与三处 OAuth 元数据端点（`200`）验收，通过后再推送至 `ghcr.io/aice-chen/cuhksz-blackboard-bridge:<tag>`。
    - 遵循 `Server-ops/scripts/deploy.sh` 只拉取远程镜像（不现场编译源码）的约定，在 `Server-ops` 的 `compose.yaml` 中固定 `版本@sha256:摘要`。因本代码仓为私有，首次发布后需在 GitHub Package 设置中将镜像包设为 Public（镜像内不含密钥或个人数据），或在服务器配置只读 `read:packages` 拉取凭据。
 2. **目录权限隔离与备份排除**：
    - `deploy.sh` 每次执行会将 `/srv/data/blackboard` 顶层目录设为 `0755`。为确保加密会话与 OAuth 状态目录保持 `0700`（属主 `10001:10001`），`compose.yaml` 挂载 `/srv/data/blackboard:/data` 时应设置 `BB_SYNC_HOME=/data/state`，并将 `/srv/data/blackboard/state/ephemeral-cache` 列入 `Server-ops/scripts/backup-excludes.txt`。
 3. **分步门控（防每日体检误告警）**：
    - `Server-ops/scripts/check.sh` 以 `[ -d "/srv/data/$svc" ]` 判定服务是否已正式启用。首次运行 `sudo /srv/ops/scripts/deploy.sh blackboard` 会在创建 `/srv/data/blackboard` 之前自动生成 `/srv/secrets/blackboard.env`（含随机生成的 `JWT_SIGNING_KEY`、`STORAGE_ENCRYPTION_SECRET`、`SESSION_PUSH_TOKEN`）并以 `exit 3` 提示填写 `GITHUB_CLIENT_ID` 与 `GITHUB_CLIENT_SECRET`。在用户填妥 GitHub OAuth 凭据前，切勿手动创建 `/srv/data/blackboard` 或执行 `deploy.sh --all`。
 
-## 6. `0.2.2` 验证记录
+## 6. `0.2.3` 验证记录
 
 在本机隔离环境（临时 `BB_SYNC_HOME`，未触碰 `%LOCALAPPDATA%\CUHKSZBlackboardSync` 用户真实数据）下执行并通过以下全部验证：
 
@@ -103,4 +103,4 @@ node scripts/smoke-connection.mjs
 | `npm run check` | TypeScript 全仓严格类型检查通过 |
 | `npm test` | 55 项通过，0 失败，0 跳过（覆盖原生 HTTP CookieJar、加密存储与复合锁、多格式文件解析与 ZipBomb/XXE 防护、成绩/日历/远程文件通道、OAuth 2.1 DCR/PKCE/白名单/重启保持、双模 MCP 12/22 工具暴露边界、宿主机路径剥离、PNG 多模态 `image` 块与独立 `build/server/server.mjs` HTTP `/mcp` 端到端调用） |
 | `npm run build` | 成功构建 `plugins/cuhksz-blackboard/dist/` 本地自包含插件与 `build/server/server.mjs` 轻量服务端包 |
-| `node scripts/smoke-connection.mjs` | 离线 stdio MCP 面板、设置扩展与连接状态工具验证通过，服务端版本号 `0.2.2` |
+| `node scripts/smoke-connection.mjs` | 离线 stdio MCP 面板、设置扩展与连接状态工具验证通过，服务端版本号 `0.2.3` |

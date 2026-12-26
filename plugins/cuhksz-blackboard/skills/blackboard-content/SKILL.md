@@ -3,9 +3,9 @@ name: blackboard-content
 description: Access CUHKSZ Blackboard courses, native menus, Content, hosted files, announcements, To Do, assignment details, grades, and calendar. Use to read course information on demand or incrementally download course materials in local mode.
 ---
 
-# CUHKSZ Blackboard
+# CUHKSZ BlackBoard Bridge
 
-This integration targets `https://bb.cuhk.edu.cn` (The Chinese University of Hong Kong, Shenzhen). Version `0.2.2` supports two runtime modes from one codebase:
+This integration targets `https://bb.cuhk.edu.cn` (The Chinese University of Hong Kong, Shenzhen). Version `0.2.3` supports two runtime modes from one codebase:
 
 - **Local mode (`local`)**: runs over stdio on the user's computer, exposing the 12 read-only channel tools together with the local account panel, interactive school login, and incremental course material download tools.
 - **Server mode (`server`, `BB_RUNTIME_MODE=server`)**: runs over stateless Streamable HTTP protected by Owner GitHub OAuth 2.1, exposing only the 12 read-only channel tools without host filesystem paths, local browser login, or bulk disk download tools.

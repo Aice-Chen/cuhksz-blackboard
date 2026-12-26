@@ -1,13 +1,13 @@
-# CUHKSZ Blackboard
+# CUHKSZ BlackBoard Bridge
 
-香港中文大学（深圳）Blackboard 课程信息读取与课件同步工具（版本 `0.2.2`），目标站点为 **https://bb.cuhk.edu.cn**。
+香港中文大学（深圳）Blackboard 课程信息读取与课件同步工具（版本 `0.2.3`），目标站点为 **https://bb.cuhk.edu.cn**。
 
 本项目采用单一代码库双运行模式架构：
 
 - **本地模式（`local`，默认）**：在本机通过 stdio 提供 MCP 服务、命令行（CLI）与 MCP App 账户连接面板，支持读取课程原生菜单、Content、托管课件与附件内容、公告、原生 To Do、作业详情、My Grades 成绩单与日历日程，并支持按指定资源或课程将课件增量下载到本机目录。
 - **服务端模式（`server`，`BB_RUNTIME_MODE=server`）**：通过无状态 Streamable HTTP（`/mcp`）对外提供远程 MCP 服务，前置 GitHub Owner OAuth 2.1 认证与学校会话加密存储，仅暴露 12 个跨环境只读工具，不暴露本地浏览器弹窗、宿主机路径或批量磁盘下载工具；所有课件与附件均通过受认证的 MCP 通道按需提取返回。
 
-代码仓库：[Aice-Chen/cuhksz-blackboard](https://github.com/Aice-Chen/cuhksz-blackboard)（私有）。开发约束见 [AGENTS.md](AGENTS.md)；当前架构基线、跨 IP 会话实测结论与部署规范见 [HANDOFF.md](HANDOFF.md)；Claude 入口见 [CLAUDE.md](CLAUDE.md)。服务器编排与运维规则统一由 [Server-ops](https://github.com/Aice-Chen/Server-ops) 管理。
+代码仓库：[Aice-Chen/cuhksz-blackboard-bridge](https://github.com/Aice-Chen/cuhksz-blackboard-bridge)。开发约束见 [AGENTS.md](AGENTS.md)；当前架构基线、跨 IP 会话实测结论与部署规范见 [HANDOFF.md](HANDOFF.md)；Claude 入口见 [CLAUDE.md](CLAUDE.md)。服务器编排与运维规则统一由 [Server-ops](https://github.com/Aice-Chen/Server-ops) 管理。
 
 ## 文件位置与运行数据
 
