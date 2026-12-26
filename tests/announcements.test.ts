@@ -89,9 +89,7 @@ test('live HTTP traversal handles pagination, scope isolation, partial errors, c
     assert.equal(partial.total, 1); assert.equal(partial.complete, false); assert.equal(partial.courses[0].status, 'partial');
     mode = 'cycle'; assert.equal((await listAnnouncements('TEST1000')).complete, false);
     mode = 'login';
-    const expired = await listAnnouncements('TEST1000');
-    assert.equal(expired.complete, false); assert.equal(expired.courses[0].status, 'failed');
-    assert.ok(expired.courses[0].warnings[0].includes('begin_login'));
+    await assert.rejects(listAnnouncements('TEST1000'), /begin_login/);
     const client = await Blackboard.open();
     try {
       await assert.rejects(client.html(announcementUrl(baseUrl, '_1_1')), /Content/);
