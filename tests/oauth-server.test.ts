@@ -75,6 +75,30 @@ function createPkcePair(): { verifier: string; challenge: string } {
   return { verifier, challenge };
 }
 
+const FETCH_RESTRICTED_PORTS = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
+]);
+
+async function listenFetchSafeLoopback(
+  handler: http.RequestListener,
+): Promise<{ server: http.Server; port: number }> {
+  const discarded: http.Server[] = [];
+  try {
+    for (let i = 0; i < 5; i++) {
+      const candidate = http.createServer(handler);
+      await new Promise<void>(resolve => candidate.listen(0, '127.0.0.1', resolve));
+      const port = (candidate.address() as AddressInfo).port;
+      if (!FETCH_RESTRICTED_PORTS.has(port) && !(port >= 6000 && port <= 6063)) {
+        return { server: candidate, port };
+      }
+      discarded.push(candidate);
+    }
+    throw new Error('Failed to bind non-restricted ephemeral port');
+  } finally {
+    await Promise.all(discarded.map(s => new Promise<void>(r => s.close(() => r()))));
+  }
+}
+
 function createTestMcpServerFactory() {
   return () => {
     const mcp = new McpServer({ name: 'cuhksz-blackboard-test', version: '0.1.8' });
@@ -114,7 +138,7 @@ async function startMockGitHubServer(): Promise<MockGitHubControl> {
     close: async () => {},
   };
 
-  const server = http.createServer((req, res) => {
+  const { server, port } = await listenFetchSafeLoopback((req, res) => {
     const u = new URL(req.url || '/', 'http://127.0.0.1');
 
     if (req.method === 'GET' && u.pathname === '/login/oauth/authorize') {
@@ -181,8 +205,6 @@ async function startMockGitHubServer(): Promise<MockGitHubControl> {
     res.end();
   });
 
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as AddressInfo).port;
   control.baseUrl = `http://127.0.0.1:${port}`;
   control.close = async () => {
     server.closeAllConnections();
@@ -216,7 +238,7 @@ async function startMockBlackboardServer(): Promise<MockBlackboardControl> {
     close: async () => {},
   };
 
-  const server = http.createServer((req, res) => {
+  const { server, port } = await listenFetchSafeLoopback((req, res) => {
     control.requestCount++;
     if (control.mode === 'unavailable') {
       res.writeHead(503, { 'content-type': 'text/plain' });
@@ -285,8 +307,6 @@ async function startMockBlackboardServer(): Promise<MockBlackboardControl> {
     );
   });
 
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as AddressInfo).port;
   control.baseUrl = `http://127.0.0.1:${port}`;
   control.close = async () => {
     server.closeAllConnections();
@@ -344,12 +364,18 @@ test('health probe, root banner, Host header allowlist, anonymous 401 resource_m
       });
 
       try {
-        // 1. GET /health strictly returns 200 text/plain 'ok' and makes 0 Blackboard requests
+        // 1. GET /health strictly returns 200 text/plain 'ok', makes 0 Blackboard requests, and performs zero disk writes
+        const dirStatBefore = await fs.stat(home);
+        const filesBefore = await fs.readdir(home);
         const healthRes = await fetch(`${running.baseUrl}/health`);
         assert.equal(healthRes.status, 200);
         assert.match(healthRes.headers.get('content-type') || '', /^text\/plain\b/i);
         assert.equal(await healthRes.text(), 'ok');
         assert.equal(mockBb.requestCount, 0);
+        const dirStatAfter = await fs.stat(home);
+        const filesAfter = await fs.readdir(home);
+        assert.deepEqual(filesAfter, filesBefore);
+        assert.equal(dirStatAfter.mtimeMs, dirStatBefore.mtimeMs);
 
         // Docker internal Host: blackboard:8000 must also pass DNS rebinding check
         const dockerHostStatus = await new Promise<number>((resolve, reject) => {
@@ -528,6 +554,32 @@ test('DCR enforces redirect_uris policy (ChatGPT, Claude, Alma loopback), non-ex
         assert.equal(almaClient.token_endpoint_auth_method, 'none');
         assert.equal(almaClient.client_secret, undefined);
 
+        // RFC 6749 §4.1.3: client with multiple redirect_uris MUST send matching redirect_uri at /token
+        const multiUriPkce = createPkcePair();
+        const multiAuthUrl = new URL('/authorize', running.baseUrl);
+        multiAuthUrl.searchParams.set('response_type', 'code');
+        multiAuthUrl.searchParams.set('client_id', almaClient.client_id);
+        multiAuthUrl.searchParams.set('redirect_uri', 'http://127.0.0.1:23002/callback');
+        multiAuthUrl.searchParams.set('code_challenge', multiUriPkce.challenge);
+        multiAuthUrl.searchParams.set('code_challenge_method', 'S256');
+        const m1 = await fetch(multiAuthUrl.href, { redirect: 'manual' });
+        const m2 = await fetch(m1.headers.get('location')!, { redirect: 'manual' });
+        const m3 = await fetch(m2.headers.get('location')!, { redirect: 'manual' });
+        assert.equal(m3.status, 302);
+        const multiCode = new URL(m3.headers.get('location')!).searchParams.get('code')!;
+        const omittedRedirectRes = await fetch(`${running.baseUrl}/token`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'authorization_code',
+            client_id: almaClient.client_id,
+            code: multiCode,
+            code_verifier: multiUriPkce.verifier,
+            // redirect_uri intentionally omitted for multi-URI client -> must fail with 400 invalid_grant!
+          }).toString(),
+        });
+        assert.equal(omittedRedirectRes.status, 400);
+
         // Reject non-loopback plaintext HTTP and unsafe URIs
         for (const badUri of [
           'http://evil.example/cb',
@@ -636,12 +688,14 @@ test('PKCE S256 flow enforces dual GitHub whitelist (login + numeric id), defaul
       ALLOWED_GITHUB_ID: '271051905',
     },
     async () => {
+      let currentNowMs = Date.now();
       let running = await startHttpServer({
         host: '127.0.0.1',
         port: 0,
         githubOAuthBaseUrl: mockGh.baseUrl,
         githubApiBaseUrl: mockGh.baseUrl,
         rateLimit: false,
+        now: () => currentNowMs,
         createMcpServer: createTestMcpServerFactory(),
         installSignalHandlers: false,
       });
@@ -825,37 +879,58 @@ test('PKCE S256 flow enforces dual GitHub whitelist (login + numeric id), defaul
           githubOAuthBaseUrl: mockGh.baseUrl,
           githubApiBaseUrl: mockGh.baseUrl,
           rateLimit: false,
+          now: () => currentNowMs,
           createMcpServer: createTestMcpServerFactory(),
           installSignalHandlers: false,
         });
 
-        // Exchange persisted refresh_token after restart for a new JWT!
-        const refreshRes = await fetch(`${fixedBaseUrl}/token`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({
-            grant_type: 'refresh_token',
-            client_id: dcrClient.client_id,
-            client_secret: dcrClient.client_secret,
-            refresh_token: tokens1.refresh_token,
-          }).toString(),
-        });
-        assert.equal(refreshRes.status, 200);
-        const tokens2 = await refreshRes.json();
+        // Concurrent Promise.all 3x refresh of the SAME refresh_token within the 30s grace window:
+        // all 3 requests must return HTTP 200 with identical rotated OAuthTokens!
+        const refreshBody = new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: dcrClient.client_id,
+          client_secret: dcrClient.client_secret,
+          refresh_token: tokens1.refresh_token,
+        }).toString();
+
+        const [concRes1, concRes2, concRes3] = await Promise.all([
+          fetch(`${fixedBaseUrl}/token`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded' },
+            body: refreshBody,
+          }),
+          fetch(`${fixedBaseUrl}/token`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded' },
+            body: refreshBody,
+          }),
+          fetch(`${fixedBaseUrl}/token`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded' },
+            body: refreshBody,
+          }),
+        ]);
+        assert.equal(concRes1.status, 200);
+        assert.equal(concRes2.status, 200);
+        assert.equal(concRes3.status, 200);
+
+        const [tokens2, tokens2b, tokens2c] = await Promise.all([
+          concRes1.json(),
+          concRes2.json(),
+          concRes3.json(),
+        ]);
         assert.ok(tokens2.access_token);
         assert.ok(tokens2.refresh_token);
         assert.notEqual(tokens2.refresh_token, tokens1.refresh_token);
+        assert.deepEqual(tokens2b, tokens2);
+        assert.deepEqual(tokens2c, tokens2);
 
-        // Old rotated refresh token must no longer work
+        // Advance clock past the 30s grace window -> replaying old refresh_token must strictly fail with 400!
+        currentNowMs += 31_000;
         const oldRefreshReplay = await fetch(`${fixedBaseUrl}/token`, {
           method: 'POST',
           headers: { 'content-type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({
-            grant_type: 'refresh_token',
-            client_id: dcrClient.client_id,
-            client_secret: dcrClient.client_secret,
-            refresh_token: tokens1.refresh_token,
-          }).toString(),
+          body: refreshBody,
         });
         assert.equal(oldRefreshReplay.status, 400);
 
@@ -877,27 +952,43 @@ test('PKCE S256 flow enforces dual GitHub whitelist (login + numeric id), defaul
         });
         await mcpClient2.close();
 
-        // Revoke access token and verify /mcp immediately rejects it with 401
-        const revokeRes = await fetch(`${fixedBaseUrl}/revoke`, {
+        // Revoking a refresh token within the 30s grace window immediately purges its grace entry too
+        const nextRefreshRes = await fetch(`${fixedBaseUrl}/token`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            client_id: dcrClient.client_id,
+            client_secret: dcrClient.client_secret,
+            refresh_token: tokens2.refresh_token,
+          }).toString(),
+        });
+        assert.equal(nextRefreshRes.status, 200);
+        const tokens3 = await nextRefreshRes.json();
+
+        // Still within 30s grace of tokens2 -> tokens3; revoke tokens3.refresh_token and verify tokens2.refresh_token grace replay is immediately rejected
+        const revokeRefreshRes = await fetch(`${fixedBaseUrl}/revoke`, {
           method: 'POST',
           headers: { 'content-type': 'application/x-www-form-urlencoded' },
           body: new URLSearchParams({
             client_id: dcrClient.client_id,
             client_secret: dcrClient.client_secret,
-            token: tokens2.access_token,
+            token: tokens3.refresh_token,
           }).toString(),
         });
-        assert.equal(revokeRes.status, 200);
+        assert.equal(revokeRefreshRes.status, 200);
 
-        const afterRevokeMcp = await fetch(`${fixedBaseUrl}/mcp`, {
+        const graceAfterRevokeRes = await fetch(`${fixedBaseUrl}/token`, {
           method: 'POST',
-          headers: {
-            authorization: `Bearer ${tokens2.access_token}`,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            client_id: dcrClient.client_id,
+            client_secret: dcrClient.client_secret,
+            refresh_token: tokens2.refresh_token,
+          }).toString(),
         });
-        assert.equal(afterRevokeMcp.status, 401);
+        assert.equal(graceAfterRevokeRes.status, 400);
       } finally {
         await running.close();
         await mockGh.close();
@@ -1056,12 +1147,14 @@ test('POST /admin/session & pushLocalSession enforce auth, transport safety, enc
         assert.ok(!JSON.stringify(pushRes1).includes(mockBb.validBbCookie));
 
         const serverStatePath = path.join(serverHome, 'storage-state.json');
+        const serverLoginPath = path.join(serverHome, 'login.json');
         const rawEncryptedBefore = await fs.readFile(serverStatePath, 'utf8');
+        const rawLoginBefore = await fs.readFile(serverLoginPath, 'utf8');
         assert.ok(!rawEncryptedBefore.includes(mockBb.validBbCookie));
         assert.ok(!rawEncryptedBefore.includes('should_never_be_pushed'));
         assert.equal(JSON.parse(rawEncryptedBefore).encrypted, true);
 
-        // 5. Pushing an INVALID / EXPIRED school session MUST fail with 422 AND leave existing valid session untouched!
+        // 5. Pushing an INVALID / EXPIRED school session MUST fail with 422 AND leave existing valid session & login.json untouched!
         const invalidPush = await fetch(`${running.baseUrl}/admin/session`, {
           method: 'POST',
           headers: {
@@ -1087,10 +1180,16 @@ test('POST /admin/session & pushLocalSession enforce auth, transport safety, enc
         assert.equal(invalidPush.status, 422);
 
         const rawEncryptedAfterFailedPush = await fs.readFile(serverStatePath, 'utf8');
+        const rawLoginAfterFailedPush = await fs.readFile(serverLoginPath, 'utf8');
         assert.equal(
           rawEncryptedAfterFailedPush,
           rawEncryptedBefore,
           'Failed session push must NEVER overwrite existing valid encrypted session on disk',
+        );
+        assert.equal(
+          rawLoginAfterFailedPush,
+          rawLoginBefore,
+          'Failed session push must NEVER modify login.json or trigger 60s throttle cooldown',
         );
 
         const statusStillHealthy = await fetch(`${running.baseUrl}/admin/session/status`, {
@@ -1175,13 +1274,12 @@ test('POST /admin/session & pushLocalSession enforce auth, transport safety, enc
 
 test('runSessionHealthcheckPing distinguishes healthy, reauth_required (/fail), and degraded_upstream (no false alarm), and standalone server.mjs runs without node_modules', async () => {
   const hcHits: string[] = [];
-  const hcServer = http.createServer((req, res) => {
+  const { server: hcServer, port: hcPort } = await listenFetchSafeLoopback((req, res) => {
     hcHits.push(req.url || '/');
     res.writeHead(200);
     res.end('OK');
   });
-  await new Promise<void>(resolve => hcServer.listen(0, '127.0.0.1', resolve));
-  const hcBase = `http://127.0.0.1:${(hcServer.address() as AddressInfo).port}/ping/uuid-1`;
+  const hcBase = `http://127.0.0.1:${hcPort}/ping/uuid-1`;
 
   try {
     assert.equal(

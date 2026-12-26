@@ -41,6 +41,8 @@ export const DEFAULT_AUTH_CODE_TTL_SECONDS = 5 * 60;
 export const DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 export const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60;
 export const DEFAULT_MAX_REFRESH_TOKENS = 128;
+export const DEFAULT_REFRESH_TOKEN_GRACE_SECONDS = 30;
+export const DEFAULT_MAX_REFRESH_GRACE_ENTRIES = 64;
 
 export interface HttpResponseLike {
   setHeader(name: string, value: string): unknown;
@@ -73,6 +75,7 @@ export interface OwnerGitHubOAuthOptions {
   authCodeTtlSeconds?: number;
   accessTokenTtlSeconds?: number;
   refreshTokenTtlSeconds?: number;
+  refreshTokenGraceSeconds?: number;
   maxRefreshTokens?: number;
   now?: () => number;
 }
@@ -126,6 +129,18 @@ interface AuthorizationCodeRecord {
   createdAt: number;
   expiresAt: number;
   challenged: boolean;
+}
+
+interface RotatedRefreshGraceEntry {
+  oldTokenHash: string;
+  newTokenHash: string;
+  clientId: string;
+  scopes: string[];
+  audience: string;
+  accessTokenJti: string;
+  accessTokenExp: number;
+  tokens: OAuthTokens;
+  expiresAtMs: number;
 }
 
 function isEncryptedEnvelope(value: unknown): value is EncryptedEnvelopeV1 {
@@ -227,12 +242,14 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
   private readonly authCodeTtlSeconds: number;
   private readonly accessTokenTtlSeconds: number;
   private readonly refreshTokenTtlSeconds: number;
+  private readonly refreshTokenGraceSeconds: number;
   private readonly maxRefreshTokens: number;
   private readonly now: () => number;
 
   private loadedDir?: string;
   private readonly clients = new Map<string, PersistedClientRecord>();
   private readonly refreshTokens = new Map<string, PersistedRefreshTokenRecord>();
+  private readonly rotatedRefreshGrace = new Map<string, RotatedRefreshGraceEntry>();
   private readonly pendingAuthorizations = new Map<string, PendingAuthorization>();
   private readonly authCodes = new Map<string, AuthorizationCodeRecord>();
   private readonly revokedAccessJtis = new Map<string, number>();
@@ -300,6 +317,10 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
     this.accessTokenTtlSeconds = options.accessTokenTtlSeconds ?? DEFAULT_ACCESS_TOKEN_TTL_SECONDS;
     this.refreshTokenTtlSeconds =
       options.refreshTokenTtlSeconds ?? DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
+    this.refreshTokenGraceSeconds = Math.max(
+      0,
+      options.refreshTokenGraceSeconds ?? DEFAULT_REFRESH_TOKEN_GRACE_SECONDS,
+    );
     this.maxRefreshTokens = options.maxRefreshTokens ?? DEFAULT_MAX_REFRESH_TOKENS;
     this.now = options.now ?? (() => Date.now());
 
@@ -429,6 +450,12 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
     for (const [jti, exp] of this.revokedAccessJtis) {
       if (exp <= nowSec) {
         this.revokedAccessJtis.delete(jti);
+      }
+    }
+
+    for (const [oldHash, entry] of this.rotatedRefreshGrace) {
+      if (entry.expiresAtMs <= nowMs) {
+        this.rotatedRefreshGrace.delete(oldHash);
       }
     }
   }
@@ -795,7 +822,9 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
     githubId: string;
     githubLogin: string;
     nowSec: number;
+    jti?: string;
   }): Promise<string> {
+    const jti = params.jti ?? crypto.randomUUID();
     return new SignJWT({
       client_id: params.clientId,
       scope: params.scopes.join(' '),
@@ -808,20 +837,25 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
       .setAudience(params.audience)
       .setIssuedAt(params.nowSec)
       .setExpirationTime(params.nowSec + this.accessTokenTtlSeconds)
-      .setJti(crypto.randomUUID())
+      .setJti(jti)
       .sign(this.jwtSecretBytes);
   }
 
-  private async issueTokens(params: {
-    clientId: string;
-    scopes: string[];
-    audience: string;
-    githubId: string;
-    githubLogin: string;
-    replacedRefreshTokenHash?: string;
-  }): Promise<OAuthTokens> {
-    const nowMs = this.now();
-    const nowSec = Math.floor(nowMs / 1000);
+  private async issueTokensUnlocked(
+    oauthDir: string,
+    params: {
+      clientId: string;
+      scopes: string[];
+      audience: string;
+      githubId: string;
+      githubLogin: string;
+      nowMs: number;
+      replacedRefreshTokenHash?: string;
+    },
+  ): Promise<{ tokens: OAuthTokens; refreshTokenHash: string; jti: string; exp: number }> {
+    const nowSec = Math.floor(params.nowMs / 1000);
+    const jti = crypto.randomUUID();
+    const exp = nowSec + this.accessTokenTtlSeconds;
     const accessToken = await this.signAccessToken({
       clientId: params.clientId,
       scopes: params.scopes,
@@ -829,51 +863,52 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
       githubId: params.githubId,
       githubLogin: params.githubLogin,
       nowSec,
+      jti,
     });
 
     const rawRefreshToken = crypto.randomBytes(48).toString('base64url');
     const refreshTokenHash = hash(rawRefreshToken);
 
-    await this.withStoreLock(async oauthDir => {
-      this.pruneExpiredRefreshTokensUnlocked(nowSec);
-      if (params.replacedRefreshTokenHash) {
-        this.refreshTokens.delete(params.replacedRefreshTokenHash);
-      }
+    this.pruneExpiredRefreshTokensUnlocked(nowSec);
+    if (params.replacedRefreshTokenHash) {
+      this.refreshTokens.delete(params.replacedRefreshTokenHash);
+    }
 
-      if (this.refreshTokens.size >= this.maxRefreshTokens) {
-        let oldestHash: string | undefined;
-        let oldestIssued = Number.POSITIVE_INFINITY;
-        for (const [keyHash, rec] of this.refreshTokens) {
-          if (rec.issuedAt < oldestIssued) {
-            oldestHash = keyHash;
-            oldestIssued = rec.issuedAt;
-          }
-        }
-        if (oldestHash) {
-          this.refreshTokens.delete(oldestHash);
+    if (this.refreshTokens.size >= this.maxRefreshTokens) {
+      let oldestHash: string | undefined;
+      let oldestIssued = Number.POSITIVE_INFINITY;
+      for (const [keyHash, rec] of this.refreshTokens) {
+        if (rec.issuedAt < oldestIssued) {
+          oldestHash = keyHash;
+          oldestIssued = rec.issuedAt;
         }
       }
+      if (oldestHash) {
+        this.refreshTokens.delete(oldestHash);
+      }
+    }
 
-      this.refreshTokens.set(refreshTokenHash, {
-        tokenHash: refreshTokenHash,
-        clientId: params.clientId,
-        scopes: params.scopes,
-        resource: params.audience,
-        githubId: params.githubId,
-        githubLogin: params.githubLogin,
-        issuedAt: nowSec,
-        expiresAt: nowSec + this.refreshTokenTtlSeconds,
-      });
-      await this.persistTokensUnlocked(oauthDir);
+    this.refreshTokens.set(refreshTokenHash, {
+      tokenHash: refreshTokenHash,
+      clientId: params.clientId,
+      scopes: params.scopes,
+      resource: params.audience,
+      githubId: params.githubId,
+      githubLogin: params.githubLogin,
+      issuedAt: nowSec,
+      expiresAt: nowSec + this.refreshTokenTtlSeconds,
     });
+    await this.persistTokensUnlocked(oauthDir);
 
-    return {
+    const tokens: OAuthTokens = {
       access_token: accessToken,
       token_type: 'Bearer',
       expires_in: this.accessTokenTtlSeconds,
       refresh_token: rawRefreshToken,
       scope: params.scopes.join(' '),
     };
+
+    return { tokens, refreshTokenHash, jti, exp };
   }
 
   async exchangeAuthorizationCode(
@@ -894,6 +929,12 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError('Invalid or expired authorization code.');
     }
 
+    if (client.redirect_uris.length > 1 && redirectUri === undefined) {
+      throw new InvalidGrantError(
+        'redirect_uri is required when client has multiple registered redirect_uris.',
+      );
+    }
+
     if (redirectUri !== undefined && redirectUri !== record.redirectUri) {
       throw new InvalidGrantError('redirect_uri does not match the authorization request.');
     }
@@ -910,12 +951,16 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
 
     const audience = resource ? this.resolveTargetResource(resource) : record.resource;
 
-    return this.issueTokens({
-      clientId: client.client_id,
-      scopes: record.scopes,
-      audience,
-      githubId: record.githubId,
-      githubLogin: record.githubLogin,
+    return this.withStoreLock(async oauthDir => {
+      const issued = await this.issueTokensUnlocked(oauthDir, {
+        clientId: client.client_id,
+        scopes: record.scopes,
+        audience,
+        githubId: record.githubId,
+        githubLogin: record.githubLogin,
+        nowMs: this.now(),
+      });
+      return issued.tokens;
     });
   }
 
@@ -929,51 +974,119 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError('Missing refresh token.');
     }
 
-    const nowSec = Math.floor(this.now() / 1000);
     const tokenHash = hash(refreshToken);
+    const requestedScopes =
+      scopes && scopes.filter(Boolean).length > 0 ? scopes.filter(Boolean) : undefined;
 
-    const record = await this.withStoreLock(async oauthDir => {
+    return this.withStoreLock(async oauthDir => {
+      const nowMs = this.now();
+      const nowSec = Math.floor(nowMs / 1000);
+      this.pruneExpiredInMemory(nowMs);
       const pruned = this.pruneExpiredRefreshTokensUnlocked(nowSec);
+
       const found = this.refreshTokens.get(tokenHash);
       if (!found) {
+        const grace = this.rotatedRefreshGrace.get(tokenHash);
+        if (
+          grace &&
+          grace.expiresAtMs > nowMs &&
+          grace.clientId === client.client_id &&
+          this.refreshTokens.has(grace.newTokenHash)
+        ) {
+          if (requestedScopes) {
+            const sameScopeSet =
+              requestedScopes.length === grace.scopes.length &&
+              requestedScopes.every(s => grace.scopes.includes(s));
+            if (!sameScopeSet) {
+              throw new InvalidGrantError(
+                'Concurrent refresh scope does not match rotated token.',
+              );
+            }
+          }
+          const expectedAud = resource ? this.resolveTargetResource(resource) : grace.audience;
+          if (expectedAud !== grace.audience) {
+            throw new InvalidGrantError(
+              'Concurrent refresh resource does not match rotated token.',
+            );
+          }
+          if (pruned) {
+            await this.persistTokensUnlocked(oauthDir);
+          }
+          return { ...grace.tokens };
+        }
+
+        if (grace) {
+          this.rotatedRefreshGrace.delete(tokenHash);
+        }
         if (pruned) {
           await this.persistTokensUnlocked(oauthDir);
         }
-        return undefined;
+        throw new InvalidGrantError('Invalid or expired refresh token.');
       }
-      if (found.clientId !== client.client_id || found.expiresAt <= nowSec) {
-        if (found.expiresAt <= nowSec) {
-          this.refreshTokens.delete(tokenHash);
+
+      if (found.expiresAt <= nowSec) {
+        this.refreshTokens.delete(tokenHash);
+        await this.persistTokensUnlocked(oauthDir);
+        throw new InvalidGrantError('Invalid or expired refresh token.');
+      }
+
+      if (found.clientId !== client.client_id) {
+        if (pruned) {
           await this.persistTokensUnlocked(oauthDir);
         }
-        return undefined;
+        throw new InvalidGrantError('Invalid or expired refresh token.');
       }
-      return { ...found, scopes: [...found.scopes] };
-    });
 
-    if (!record) {
-      throw new InvalidGrantError('Invalid or expired refresh token.');
-    }
-
-    const effectiveScopes =
-      scopes && scopes.filter(Boolean).length > 0 ? scopes.filter(Boolean) : record.scopes;
-    for (const requestedScope of effectiveScopes) {
-      if (!record.scopes.includes(requestedScope)) {
-        throw new InvalidGrantError(`Requested scope '${requestedScope}' exceeds granted scopes.`);
+      const effectiveScopes = requestedScopes ?? [...found.scopes];
+      for (const requestedScope of effectiveScopes) {
+        if (!found.scopes.includes(requestedScope)) {
+          throw new InvalidGrantError(`Requested scope '${requestedScope}' exceeds granted scopes.`);
+        }
       }
-    }
 
-    const audience = resource
-      ? this.resolveTargetResource(resource)
-      : record.resource || this.mcpResourceUrl.href;
+      const audience = resource
+        ? this.resolveTargetResource(resource)
+        : found.resource || this.mcpResourceUrl.href;
 
-    return this.issueTokens({
-      clientId: client.client_id,
-      scopes: effectiveScopes,
-      audience,
-      githubId: record.githubId,
-      githubLogin: record.githubLogin,
-      replacedRefreshTokenHash: tokenHash,
+      // Client presenting `tokenHash` proves receipt of `tokenHash`; retire any prior grace pointer to it.
+      for (const [prevOldHash, graceEntry] of this.rotatedRefreshGrace) {
+        if (graceEntry.newTokenHash === tokenHash) {
+          this.rotatedRefreshGrace.delete(prevOldHash);
+        }
+      }
+
+      const issued = await this.issueTokensUnlocked(oauthDir, {
+        clientId: client.client_id,
+        scopes: effectiveScopes,
+        audience,
+        githubId: found.githubId,
+        githubLogin: found.githubLogin,
+        nowMs,
+        replacedRefreshTokenHash: tokenHash,
+      });
+
+      if (this.refreshTokenGraceSeconds > 0) {
+        while (this.rotatedRefreshGrace.size >= DEFAULT_MAX_REFRESH_GRACE_ENTRIES) {
+          const oldestGraceKey = this.rotatedRefreshGrace.keys().next().value;
+          if (!oldestGraceKey) {
+            break;
+          }
+          this.rotatedRefreshGrace.delete(oldestGraceKey);
+        }
+        this.rotatedRefreshGrace.set(tokenHash, {
+          oldTokenHash: tokenHash,
+          newTokenHash: issued.refreshTokenHash,
+          clientId: client.client_id,
+          scopes: effectiveScopes,
+          audience,
+          accessTokenJti: issued.jti,
+          accessTokenExp: issued.exp,
+          tokens: { ...issued.tokens },
+          expiresAtMs: nowMs + this.refreshTokenGraceSeconds * 1000,
+        });
+      }
+
+      return issued.tokens;
     });
   }
 
@@ -1062,9 +1175,27 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
 
     const tokenHash = hash(request.token);
     await this.withStoreLock(async oauthDir => {
+      let dirty = false;
       const existing = this.refreshTokens.get(tokenHash);
       if (existing && existing.clientId === client.client_id) {
         this.refreshTokens.delete(tokenHash);
+        dirty = true;
+      }
+
+      for (const [oldHash, grace] of this.rotatedRefreshGrace) {
+        if (
+          grace.clientId === client.client_id &&
+          (grace.oldTokenHash === tokenHash || grace.newTokenHash === tokenHash)
+        ) {
+          this.rotatedRefreshGrace.delete(oldHash);
+          if (this.refreshTokens.delete(grace.newTokenHash)) {
+            dirty = true;
+          }
+          this.revokedAccessJtis.set(grace.accessTokenJti, grace.accessTokenExp);
+        }
+      }
+
+      if (dirty) {
         await this.persistTokensUnlocked(oauthDir);
       }
     });
@@ -1082,6 +1213,11 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
         typeof p.exp === 'number'
       ) {
         this.revokedAccessJtis.set(p.jti, p.exp);
+        for (const [oldHash, grace] of this.rotatedRefreshGrace) {
+          if (grace.clientId === client.client_id && grace.accessTokenJti === p.jti) {
+            this.rotatedRefreshGrace.delete(oldHash);
+          }
+        }
       }
     } catch {
       // Per RFC 7009 §2.2, invalid or expired tokens do not cause an error on revocation.

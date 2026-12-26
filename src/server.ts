@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -290,6 +291,20 @@ async function checkDataDirWritable(): Promise<void> {
   }
 }
 
+async function checkDataDirAccessibleRuntime(): Promise<void> {
+  const dir = getDataDir();
+  try {
+    await fs.access(dir, fsConstants.R_OK | fsConstants.W_OK);
+  } catch (error: any) {
+    if (error?.code === 'ENOENT') {
+      // Only create & probe once if createHttpApp() was mounted standalone before directory creation.
+      await checkDataDirWritable();
+      return;
+    }
+    throw error;
+  }
+}
+
 function summarizeCookieDomains(state: SessionState): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const cookie of state.cookies) {
@@ -441,12 +456,12 @@ export function createHttpApp(options: HttpServerAppOptions = {}) {
     });
   }
 
-  // Anonymous health probe: strictly checks getDataDir() writability without touching Blackboard.
+  // Anonymous health probe: zero-write R_OK | W_OK directory check without touching Blackboard.
   app.get('/health', async (_req: any, res: any) => {
     res.set('Cache-Control', 'no-store');
     res.set('Content-Type', 'text/plain; charset=utf-8');
     try {
-      await checkDataDirWritable();
+      await checkDataDirAccessibleRuntime();
       res.status(200).send('ok');
     } catch {
       res.status(503).send('error');
@@ -803,24 +818,31 @@ export function createHttpApp(options: HttpServerAppOptions = {}) {
     }
 
     const syncedAt = new Date().toISOString();
-    await withSerial('session-save', async () => {
-      const release = await sessionLock('session-state', 10_000);
-      try {
-        await writeSessionState(verifiedState, getStateFile());
-        await writeJson(getLoginFile(), {
-          status: 'completed',
-          finishedAt: syncedAt,
-          message: recovered
-            ? '已接收推送会话并通过学校 SSO HTTP 流程恢复验证。'
-            : '已接收并验证学校登录会话。',
-          ...(recovered
-            ? { recovery: { attemptedAt: syncedAt, outcome: 'restored', method: 'http' } }
-            : {}),
-        });
-      } finally {
-        await release();
-      }
-    });
+    // Match recoverSession -> saveSession lock hierarchy ('login' -> 'session-save' -> 'session-state')
+    // so an in-flight background recovery cannot overwrite login.json with stale interaction_required.
+    const releaseLogin = await sessionLock('login', 15_000);
+    try {
+      await withSerial('session-save', async () => {
+        const releaseState = await sessionLock('session-state', 10_000);
+        try {
+          await writeSessionState(verifiedState, getStateFile());
+          await writeJson(getLoginFile(), {
+            status: 'completed',
+            finishedAt: syncedAt,
+            message: recovered
+              ? '已接收推送会话并通过学校 SSO HTTP 流程恢复验证。'
+              : '已接收并验证学校登录会话。',
+            ...(recovered
+              ? { recovery: { attemptedAt: syncedAt, outcome: 'restored', method: 'http' } }
+              : {}),
+          });
+        } finally {
+          await releaseState();
+        }
+      });
+    } finally {
+      await releaseLogin();
+    }
 
     res.status(200).json({
       ok: true,
@@ -865,9 +887,51 @@ export function createHttpApp(options: HttpServerAppOptions = {}) {
   return app;
 }
 
+// WHATWG Fetch Standard bad ports above 1024 that Node/undici fetch() refuses to connect to
+const FETCH_RESTRICTED_PORTS = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
+]);
+
+function isFetchRestrictedPort(port: number): boolean {
+  return FETCH_RESTRICTED_PORTS.has(port) || (port >= 6000 && port <= 6063);
+}
+
+async function bindHttpServer(host: string, requestedPort: number): Promise<http.Server> {
+  const discarded: http.Server[] = [];
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const candidate = http.createServer();
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          candidate.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          candidate.off('error', onError);
+          resolve();
+        };
+        candidate.once('error', onError);
+        candidate.once('listening', onListening);
+        candidate.listen(requestedPort, host);
+      });
+      const assignedPort = (candidate.address() as AddressInfo).port;
+      if (requestedPort !== 0 || !isFetchRestrictedPort(assignedPort)) {
+        return candidate;
+      }
+      discarded.push(candidate);
+    }
+    throw new Error('无法分配不受 Fetch 限制的随机本地端口。');
+  } finally {
+    await Promise.all(
+      discarded.map(s => new Promise<void>(resolve => s.close(() => resolve()))),
+    );
+  }
+}
+
 export async function startHttpServer(
   options: StartHttpServerOptions = {},
 ): Promise<RunningHttpServer> {
+  await checkDataDirWritable();
   await cleanupStaleRuntime();
 
   const host = options.host ?? process.env.HOST ?? DEFAULT_SERVER_HOST;
@@ -877,20 +941,7 @@ export async function startHttpServer(
     throw new Error(`无效的服务端口：${requestedPort}`);
   }
 
-  const server = http.createServer();
-  await new Promise<void>((resolve, reject) => {
-    const onError = (err: Error) => {
-      server.off('listening', onListening);
-      reject(err);
-    };
-    const onListening = () => {
-      server.off('error', onError);
-      resolve();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(requestedPort, host);
-  });
+  const server = await bindHttpServer(host, requestedPort);
 
   const addr = server.address() as AddressInfo;
   const actualPort = addr.port;
