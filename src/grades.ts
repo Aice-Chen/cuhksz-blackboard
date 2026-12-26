@@ -86,7 +86,7 @@ function parseFlexibleBbTimestamp(raw: string | null): string | null {
   return null;
 }
 
-function extractNativeIdFromAttr(raw?: string | null): string | null {
+function extractNativeIdFromAttr(raw?: string | null, courseId?: string): string | null {
   if (!raw) {
     return null;
   }
@@ -95,7 +95,19 @@ function extractNativeIdFromAttr(raw?: string | null): string | null {
     return trimmed;
   }
   const match = trimmed.match(/(_\d+_\d+)/);
-  return match && nativeId.test(match[1]) ? match[1] : null;
+  if (match && nativeId.test(match[1])) {
+    return match[1];
+  }
+  // Blackboard Original My Grades renders unlinked Upcoming / calculated row IDs as bare digits (e.g. id="114955");
+  // restore the native PK wrapper using the course's database suffix (matching course-readers.ts originalPk()).
+  if (courseId && /^\d+$/.test(trimmed)) {
+    const num = Number.parseInt(trimmed, 10);
+    const suffix = courseId.match(/^_\d+_(\d+)$/)?.[1];
+    if (suffix && Number.isSafeInteger(num) && num > 0) {
+      return `_${num}_${suffix}`;
+    }
+  }
+  return null;
 }
 
 function normalizeGradeStatus(
@@ -217,11 +229,14 @@ export function parseGrades(
 
     // 1. Identify native gradebookColumnId (outcome_definition_id, matching list_todo sourceId)
     let columnId =
-      extractNativeIdFromAttr(row.attr('id')) ||
-      extractNativeIdFromAttr(row.attr('data-column-id')) ||
-      extractNativeIdFromAttr(row.attr('data-row-id'));
+      extractNativeIdFromAttr(row.attr('id'), course.id) ||
+      extractNativeIdFromAttr(row.attr('data-column-id'), course.id) ||
+      extractNativeIdFromAttr(row.attr('data-row-id'), course.id);
 
-    let htmlContentId: string | null = extractNativeIdFromAttr(row.attr('data-content-id'));
+    let htmlContentId: string | null = extractNativeIdFromAttr(
+      row.attr('data-content-id'),
+      course.id,
+    );
     let hasAssignmentActionLink = false;
 
     row.find('[href], [onclick]').each((_, linkEl) => {
@@ -255,17 +270,27 @@ export function parseGrades(
     );
     const category = rawCatText || null;
 
-    const rawDueText = clean(gradableCell.find('.dueDate').first().text()).replace(
-      /^(?:Due(?:\s*Date)?|截止(?:时间|日期)?|到期(?:时间|日期)?)\s*[:：]\s*/i,
+    const duePrefixRegex =
+      /^(?:Due(?:\s*Date)?|截止(?:时间|日期)?|到期(?:时间|日期)?)\s*[:：]\s*/i;
+    let rawDueText = clean(gradableCell.find('.dueDate').first().text()).replace(
+      duePrefixRegex,
       '',
     );
+    if (!rawDueText) {
+      const gradableActivityText = clean(gradableCell.find('.activityType').first().text());
+      if (duePrefixRegex.test(gradableActivityText)) {
+        rawDueText = gradableActivityText.replace(duePrefixRegex, '');
+      }
+    }
     const dueAtRaw = rawDueText || null;
     const dueAt = parseFlexibleBbTimestamp(dueAtRaw) ?? restCol?.dueAt ?? null;
 
     let title = '';
     const titleAnchor = gradableCell
       .find('a')
-      .filter((_, a) => !$(a).closest('.eval-links, .itemCat, .dueDate').length)
+      .filter(
+        (_, a) => !$(a).closest('.eval-links, .itemCat, .dueDate, .activityType').length,
+      )
       .first();
     if (titleAnchor.length > 0) {
       title = clean(titleAnchor.text());
@@ -274,7 +299,7 @@ export function parseGrades(
       const gradableClone = (gradableCell.length ? gradableCell : row).clone();
       gradableClone
         .find(
-          '.itemCat, .dueDate, .eval-links, .itemDescription, .cell.activity, .cell.grade, .feedback, .comment, script, style, button',
+          '.itemCat, .dueDate, .activityType, .lastActivityDate, .eval-links, .itemDescription, .cell.activity, .cell.grade, .feedback, .comment, script, style, button',
         )
         .remove();
       title = clean(gradableClone.text());

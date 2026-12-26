@@ -302,7 +302,7 @@ export async function config(): Promise<Config> {
       : path.join(os.homedir(), 'Downloads', 'CUHKSZ-Courses'));
 
   return readJson<Config>(path.join(dir, 'config.json'), {
-    baseUrl: 'https://bb.cuhk.edu.cn',
+    baseUrl: process.env.BB_BASE_URL?.trim() || 'https://bb.cuhk.edu.cn',
     downloadRoot: defaultDownloadRoot,
     courseDirectories: {},
     browserChannel: 'msedge',

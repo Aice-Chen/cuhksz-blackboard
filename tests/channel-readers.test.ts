@@ -1386,24 +1386,35 @@ test('security regressions: configureDownloads redacts attachmentSecret, no-conf
     null,
     'Read-only attachmentRef generation must NOT create config.json when absent',
   );
+  const persistedSecretFile = await store.readJson<Record<string, unknown>>(
+    path.join(noCfgHome, 'attachment-secret.json'),
+    {},
+  );
+  assert.equal(typeof persistedSecretFile.secret, 'string');
+  assert.equal((persistedSecretFile.secret as string).length, 64);
 
-  // When configureDownloads creates config.json and subsequent calls persist attachmentSecret,
-  // configureDownloads() MUST NEVER return attachmentSecret, while previously issued tokens remain valid!
+  // Even when a legacy config.json on disk contains attachmentSecret, configureDownloads()
+  // MUST NEVER expose attachmentSecret in its returned public Config, while existing tokens remain valid!
   const dlDir = path.join(temporary, 'redacted-dl-root');
+  await store.writeJson(path.join(noCfgHome, 'config.json'), {
+    baseUrl: sampleBase,
+    downloadRoot: dlDir,
+    courseDirectories: {},
+    browserChannel: 'msedge',
+    attachmentSecret: persistedSecretFile.secret,
+  });
   const firstPublicCfg = await api.configureDownloads(dlDir);
   assert.equal('attachmentSecret' in (firstPublicCfg as any), false);
 
-  // Trigger persistence of attachmentSecret into existing config.json
   const persistedVerify = await remoteFiles.verifyAttachmentRef(memTok, sampleBase);
   assert.equal(persistedVerify.url, loginFolderUrl);
   const rawOnDisk = await store.readJson<Record<string, unknown>>(
     path.join(noCfgHome, 'config.json'),
     {},
   );
-  assert.equal(typeof rawOnDisk.attachmentSecret, 'string');
-  assert.equal((rawOnDisk.attachmentSecret as string).length, 64);
+  assert.equal(rawOnDisk.attachmentSecret, persistedSecretFile.secret);
 
-  // Calling configureDownloads() again must preserve attachmentSecret on disk but strictly strip it from return value!
+  // Calling configureDownloads() again must preserve disk fields while stripping attachmentSecret from return value!
   const secondPublicCfg = await api.configureDownloads(
     undefined,
     '_18488_1',
@@ -1411,7 +1422,7 @@ test('security regressions: configureDownloads redacts attachmentSecret, no-conf
   );
   assert.equal('attachmentSecret' in (secondPublicCfg as any), false);
   assert.equal(
-    JSON.stringify(secondPublicCfg).includes(rawOnDisk.attachmentSecret as string),
+    JSON.stringify(secondPublicCfg).includes(persistedSecretFile.secret as string),
     false,
     'configureDownloads() return value must never leak attachmentSecret',
   );
@@ -1419,7 +1430,7 @@ test('security regressions: configureDownloads redacts attachmentSecret, no-conf
     path.join(noCfgHome, 'config.json'),
     {},
   );
-  assert.equal(rawAfterUpdate.attachmentSecret, rawOnDisk.attachmentSecret);
+  assert.equal(rawAfterUpdate.attachmentSecret, persistedSecretFile.secret);
 
   // 2. Live HTTP server for:
   //    - 302 redirect from /bbcswebdav/xid-to-taketest -> /webapps/assessment/take/takeTest.jsp (MUST get 0 hits!)
@@ -1656,4 +1667,58 @@ test('security regressions: configureDownloads redacts attachmentSecret, no-conf
     secServer.closeAllConnections();
     await new Promise<void>(resolve => secServer.close(() => resolve()));
   }
+
+  // 3. My Grades unlinked Upcoming row with bare-digit id="114955" and .cell.gradable > .activityType due text
+  const upcomingCourse = {
+    id: '_18488_1',
+    code: 'CIE6053',
+    name: 'CIE6053: AI Chips',
+    url: 'https://bb.cuhk.edu.cn/webapps/blackboard/execute/launcher?type=Course&id=_18488_1&url=',
+  };
+  const upcomingGradesHtml = `
+    <div id="grades_wrapper">
+      <div class="sortable_item_row upcoming_item_row row" id="114955">
+        <div class="cell gradable">
+          12.10
+          <div class="activityType">Due: Dec 9, 2026</div>
+          <div class="itemCat">Category: Assignment</div>
+        </div>
+        <div class="cell activity">
+          <span class="activityType">Upcoming</span>
+        </div>
+        <div class="cell grade">
+          <span class="grade">-</span>
+          <span class="pointsPossible">/10</span>
+        </div>
+      </div>
+    </div>
+  `;
+  const restCols = new Map([
+    [
+      '_114955_1',
+      {
+        id: '_114955_1',
+        name: '12.10',
+        contentId: '_691700_1',
+        pointsPossible: 10,
+        dueAt: '2026-12-09T15:59:00.000Z',
+      },
+    ],
+  ]);
+  const parsedUpcoming = grades.parseGrades(
+    upcomingGradesHtml,
+    upcomingCourse,
+    'https://bb.cuhk.edu.cn',
+    { restColumns: restCols },
+  );
+  assert.equal(parsedUpcoming.complete, true);
+  assert.equal(parsedUpcoming.items.length, 1);
+  assert.equal(parsedUpcoming.items[0].id, '_114955_1');
+  assert.equal(parsedUpcoming.items[0].gradebookColumnId, '_114955_1');
+  assert.equal(parsedUpcoming.items[0].title, '12.10');
+  assert.equal(parsedUpcoming.items[0].dueAtRaw, 'Dec 9, 2026');
+  assert.equal(parsedUpcoming.items[0].dueAt, '2026-12-09T15:59:00.000Z');
+  assert.equal(parsedUpcoming.items[0].contentId, '_691700_1');
+  assert.equal(parsedUpcoming.items[0].status, 'Upcoming');
+  assert.equal(parsedUpcoming.items[0].objectRef?.id, '_18488_1:_691700_1');
 });

@@ -17,6 +17,7 @@ tmp
 artifacts
 refs
 storage-state*.json
+attachment-secret*.json
 .env
 .env.*
 *.log

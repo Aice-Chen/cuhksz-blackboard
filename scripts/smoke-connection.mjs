@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const execFileAsync = promisify(execFile);
 
 const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'bb-panel-test-'));
 const entry = path.resolve(process.argv[2] || 'plugins/cuhksz-blackboard/dist/main.mjs');
@@ -63,12 +67,23 @@ try {
     }
   }
 
+  // Direct CLI invocation of bundled dist/main.mjs must exit 0 with empty stderr
+  // (never spuriously triggering bundled server.ts or push-session.ts isDirectExecution guards).
+  const cliStatus = await execFileAsync(process.execPath, [entry, 'status'], {
+    env: { ...env, BB_SYNC_HOME: temporary },
+    timeout: 15_000,
+  });
+  assert.equal(cliStatus.stderr, '');
+  const cliStatusJson = JSON.parse(cliStatus.stdout);
+  assert.equal(cliStatusJson.connection, 'not_connected');
+
   console.log(
     JSON.stringify({
       version: client.getServerVersion().version,
       settings: 'passed',
       appResource: 'passed',
       connectionTools: 'passed',
+      bundledCliStatus: 'passed',
     }),
   );
 } finally {
