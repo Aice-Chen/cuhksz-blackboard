@@ -104,7 +104,7 @@ export async function pushLocalSession(
       authorization: `Bearer ${token}`,
       'content-type': 'application/json',
       accept: 'application/json',
-      'user-agent': 'cuhksz-blackboard-session-push/0.2.1',
+      'user-agent': 'cuhksz-blackboard-session-push/0.2.2',
     },
     body: JSON.stringify(cleaned),
     // Never follow redirects when transmitting school session cookies or bearer tokens.

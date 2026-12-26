@@ -13,7 +13,7 @@ import { countResults, getJob, recentJobs, startJob } from './jobs.js';
 import { errorMessage } from './errors.js';
 import { LoginRequired } from './types.js';
 
-export const MCP_SERVER_VERSION = '0.2.1';
+export const MCP_SERVER_VERSION = '0.2.2';
 export const CONNECTION_UI_URI = 'ui://cuhksz-blackboard/connection-v1';
 
 export type McpRuntimeMode = 'local' | 'server';

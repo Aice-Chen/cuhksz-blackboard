@@ -15,7 +15,7 @@ try {
   for (const name of ['list_course_entries', 'get_resource', 'list_todo', 'get_assignment']) {
     assert.equal(tools.find(t => t.name === name)?.annotations?.readOnlyHint, true, name);
   }
-  assert.equal(client.getServerVersion().version, '0.2.1');
+  assert.equal(client.getServerVersion().version, '0.2.2');
   if (process.argv.includes('--tools-only')) {
     const cached = await call('list_courses', { refresh: false });
     console.log(JSON.stringify({ version: client.getServerVersion().version, discovery: 'passed', cachedCourseCount: cached.courses.length }));

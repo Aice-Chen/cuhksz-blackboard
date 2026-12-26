@@ -54,11 +54,15 @@ const inContainerProbeScript = `
       throw new Error('Expected HTTP 200 from ' + pathname + ', got ' + res.status);
     }
     const data = await res.json();
+    const trimTrailingSlash = value => {
+      const text = String(value || '');
+      return text.endsWith('/') ? text.slice(0, -1) : text;
+    };
     if (pathname.includes('oauth-authorization-server')) {
-      if (String(data.issuer || '').replace(/\/$/, '') !== 'https://blackboard.example.com') {
+      if (trimTrailingSlash(data.issuer) !== 'https://blackboard.example.com') {
         throw new Error('Unexpected OAuth issuer: ' + data.issuer);
       }
-    } else if (String(data.resource || '').replace(/\/$/, '') !== 'https://blackboard.example.com/mcp') {
+    } else if (trimTrailingSlash(data.resource) !== 'https://blackboard.example.com/mcp') {
       throw new Error('Unexpected protected resource URL at ' + pathname + ': ' + data.resource);
     }
   }
