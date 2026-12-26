@@ -13,6 +13,9 @@ import {
   DEFAULT_MAX_ARCHIVE_ENTRY_BYTES,
   DEFAULT_MAX_DOCUMENT_BYTES,
   DEFAULT_MAX_IMAGE_BYTES,
+  DEFAULT_MAX_OOXML_SINGLE_XML_BYTES,
+  DEFAULT_MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES,
+  MAX_PAGE_WINDOW,
   FileReaderError,
   checkFileSizeLimit,
   detectFileFormat,
@@ -779,12 +782,95 @@ test('PNG image extraction and size guards (40 MiB document / 5 MiB image defaul
     const okLocal = await extractFileFromPath(localPdfPath);
     assert.equal(okLocal.format, 'pdf');
     assert.equal(okLocal.pages[0].text, 'Local stat test');
+
+    // Directory path must fail explicitly with NOT_A_FILE
+    await assert.rejects(
+      () => extractFileFromPath(tmpDir),
+      (err: unknown) => err instanceof FileReaderError && err.code === 'NOT_A_FILE',
+    );
   } finally {
     const resolvedTmp = path.resolve(tmpDir);
     const resolvedOsTmp = path.resolve(os.tmpdir());
     assert.ok(resolvedTmp.startsWith(resolvedOsTmp + path.sep));
     await fs.rm(resolvedTmp, { recursive: true, force: true });
   }
+});
+
+test('security and boundary regressions: O(N) DOCTYPE ReDoS guard, OOXML 4 MiB DOM cap, extensionless ZIP image limit, NaN/Infinity & MAX_PAGE_WINDOW', async () => {
+  // 1. O(N) linear-time rejection of repeated unclosed '<!DOCTYPE ' payload (no quadratic backtracking)
+  const redosPayload = '<?xml version="1.0"?>' + '<!DOCTYPE '.repeat(25_000) + '<w:document/>';
+  const redosDocx = buildZipBuffer([{ path: 'word/document.xml', data: redosPayload }]);
+  const t0 = performance.now();
+  await assert.rejects(
+    () => extractFileContent(redosDocx, { fileName: 'redos.docx' }),
+    (err: unknown) => err instanceof FileReaderError && err.code === 'XML_ENTITY_NOT_ALLOWED',
+  );
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 200, `Expected linear-time DOCTYPE rejection (<200ms), got ${elapsedMs.toFixed(1)}ms`);
+
+  // 2. VPS container memory budget: OOXML single XML capped at 4 MiB, cumulative at 16 MiB
+  assert.equal(DEFAULT_MAX_OOXML_SINGLE_XML_BYTES, 4 * 1024 * 1024);
+  assert.equal(DEFAULT_MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES, 16 * 1024 * 1024);
+  const oversizedXml =
+    '<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>' +
+    'A'.repeat(DEFAULT_MAX_OOXML_SINGLE_XML_BYTES + 1024) +
+    '</w:t></w:r></w:p></w:body></w:document>';
+  const oversizedOoxmlDocx = buildZipBuffer([{ path: 'word/document.xml', data: oversizedXml }]);
+  await assert.rejects(
+    () => extractFileContent(oversizedOoxmlDocx, { fileName: 'huge-xml.docx' }),
+    (err: unknown) => err instanceof FileReaderError && err.code === 'ZIP_BOMB_DETECTED',
+  );
+
+  // 3. Extensionless image inside ZIP must still enforce maxImageBytes (not overridden by maxArchiveEntryBytes)
+  const pngBuf = buildPngBuffer();
+  const zipWithExtensionlessPng = buildZipBuffer([{ path: 'assets/xid-diagram', data: pngBuf }]);
+  const innerImgOver = await extractFileContent(zipWithExtensionlessPng, {
+    fileName: 'bundle.zip',
+    archiveEntry: 'assets/xid-diagram',
+    maxImageBytes: 24,
+    maxArchiveEntryBytes: 1024 * 1024,
+  });
+  assert.equal(innerImgOver.ok, false);
+  assert.equal(innerImgOver.format, 'too_large');
+  assert.equal(innerImgOver.errorCode, 'ARCHIVE_ENTRY_TOO_LARGE');
+  assert.equal(innerImgOver.detectedFormat, 'image');
+  assert.equal(innerImgOver.sizeBytes, pngBuf.length);
+  assert.equal(innerImgOver.limitBytes, 24);
+
+  // 4. NaN / Infinity numeric inputs fall back cleanly and MAX_PAGE_WINDOW caps scanned PDF single-call traversal
+  assert.equal(MAX_PAGE_WINDOW, 50);
+  const nanText = await extractFileContent(Buffer.from('Hello CUHKSZ', 'utf8'), {
+    fileName: 'readme.txt',
+    offset: Number.NaN,
+    maxChars: Number.NaN,
+  });
+  assert.equal(nanText.format, 'text');
+  assert.equal(nanText.offset, 0);
+  assert.equal(nanText.text, 'Hello CUHKSZ');
+
+  const scanned65Pdf = buildPdfBuffer(Array.from({ length: 65 }, () => ''));
+  const cappedPdf = await extractFileContent(scanned65Pdf, {
+    fileName: 'scanned.pdf',
+    pageStart: 1,
+    pageEnd: 10_000,
+  });
+  assert.equal(cappedPdf.format, 'pdf');
+  assert.equal(cappedPdf.totalPages, 65);
+  assert.equal(cappedPdf.pageStart, 1);
+  assert.equal(cappedPdf.pageEnd, 50);
+  assert.equal(cappedPdf.pages.length, 50);
+  assert.equal(cappedPdf.emptyOrScannedPages.length, 50);
+  assert.equal(cappedPdf.hasMore, true);
+  assert.equal(cappedPdf.nextPage, 51);
+
+  const nanPdf = await extractFileContent(scanned65Pdf, {
+    fileName: 'scanned.pdf',
+    pageStart: Number.NaN,
+    pageEnd: Number.POSITIVE_INFINITY,
+  });
+  assert.equal(nanPdf.format, 'pdf');
+  assert.equal(nanPdf.pageStart, 1);
+  assert.equal(nanPdf.pageEnd, 10);
 });
 
 test('esbuild bundles src/file-reader.ts into standalone Node 22 ESM without missing worker or dynamic dependency errors', async () => {

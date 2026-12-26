@@ -8,12 +8,13 @@ import { getDocumentProxy } from 'unpdf';
 export const DEFAULT_MAX_DOCUMENT_BYTES = 40 * 1024 * 1024;
 export const DEFAULT_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const DEFAULT_MAX_ARCHIVE_ENTRY_BYTES = 30 * 1024 * 1024;
-export const DEFAULT_MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
-export const DEFAULT_MAX_OOXML_SINGLE_XML_BYTES = 24 * 1024 * 1024;
+export const DEFAULT_MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_MAX_OOXML_SINGLE_XML_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_MAX_ZIP_ENTRIES = 10_000;
 export const DEFAULT_ZIP_LIST_LIMIT = 500;
 export const DEFAULT_MAX_CHARS = 30_000;
 export const DEFAULT_PAGE_WINDOW = 10;
+export const MAX_PAGE_WINDOW = 50;
 export const MAX_ARCHIVE_RECURSION_DEPTH = 2;
 
 export type SupportedFileFormat = 'pdf' | 'pptx' | 'docx' | 'xlsx' | 'ipynb' | 'zip' | 'text' | 'image';
@@ -30,7 +31,8 @@ export type FileReaderErrorCode =
   | 'UNSUPPORTED_COMPRESSION'
   | 'ARCHIVE_RECURSION_LIMIT'
   | 'CORRUPT_ARCHIVE'
-  | 'CORRUPT_DOCUMENT';
+  | 'CORRUPT_DOCUMENT'
+  | 'NOT_A_FILE';
 
 export class FileReaderError extends Error {
   readonly code: FileReaderErrorCode;
@@ -727,6 +729,18 @@ export function checkFileSizeLimit(input: {
   };
 }
 
+function sanitizeInt(
+  raw: number | undefined,
+  defaultValue: number,
+  min: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return defaultValue;
+  }
+  return Math.min(max, Math.max(min, Math.floor(raw)));
+}
+
 function paginateText(fullText: string, rawOffset?: number, rawMaxChars?: number): {
   text: string;
   offset: number;
@@ -735,12 +749,9 @@ function paginateText(fullText: string, rawOffset?: number, rawMaxChars?: number
   hasMore: boolean;
   nextOffset: number | null;
 } {
-  const maxChars = Math.max(1, Math.floor(rawMaxChars ?? DEFAULT_MAX_CHARS));
+  const maxChars = sanitizeInt(rawMaxChars, DEFAULT_MAX_CHARS, 1);
   const totalChars = fullText.length;
-  let offset = Math.max(0, Math.floor(rawOffset ?? 0));
-  if (offset > totalChars) {
-    offset = totalChars;
-  }
+  let offset = sanitizeInt(rawOffset, 0, 0, totalChars);
   // If caller passed an offset landing on a trailing low surrogate, step back to the high surrogate.
   if (offset > 0 && offset < totalChars) {
     const code = fullText.charCodeAt(offset);
@@ -1069,11 +1080,12 @@ function extractZipEntryBytes(buf: Buffer, entry: ZipCentralEntry, maxEntryBytes
 // ============================================================================
 
 function assertSafeXml(xml: string, entryPath: string): void {
-  // Reject custom DTD entity declarations (Billion Laughs / XML Entity Expansion) and external SYSTEM/PUBLIC DTDs.
-  if (/<!ENTITY\b/i.test(xml) || /<!DOCTYPE\b[^>]*\b(?:SYSTEM|PUBLIC)\b/i.test(xml)) {
+  // ECMA-376 OOXML parts must not contain DTD or ENTITY declarations.
+  // Strict O(N) check without unbounded backtracking to prevent ReDoS on malformed inputs.
+  if (/<!(?:DOCTYPE|ENTITY)\b/i.test(xml)) {
     throw new FileReaderError(
       'XML_ENTITY_NOT_ALLOWED',
-      `文档内部组件 "${entryPath}" 含有不允许的 XML DTD 实体声明，已拒绝解析。`,
+      `文档内部组件 "${entryPath}" 含有不允许的 XML DTD 或实体声明，已拒绝解析。`,
     );
   }
 }
@@ -1224,14 +1236,15 @@ function formatMarkdownTable(rows: string[][]): string {
 // ============================================================================
 
 function normalizePageRange(rawStart?: number, rawEnd?: number): { reqStart: number; reqEnd: number } {
-  const reqStart = Math.max(1, Math.floor(rawStart ?? 1));
-  const defaultEnd = reqStart + DEFAULT_PAGE_WINDOW - 1;
-  const reqEnd = Math.max(reqStart, Math.floor(rawEnd ?? defaultEnd));
+  const reqStart = sanitizeInt(rawStart, 1, 1);
+  const defaultEnd = Math.min(Number.MAX_SAFE_INTEGER, reqStart + DEFAULT_PAGE_WINDOW - 1);
+  const maxAllowedEnd = Math.min(Number.MAX_SAFE_INTEGER, reqStart + MAX_PAGE_WINDOW - 1);
+  const reqEnd = sanitizeInt(rawEnd, defaultEnd, reqStart, maxAllowedEnd);
   return { reqStart, reqEnd };
 }
 
 async function extractPdf(buf: Buffer, fileName: string, options: InternalExtractOptions): Promise<PdfExtractionResult> {
-  const maxChars = Math.max(1, Math.floor(options.maxChars ?? DEFAULT_MAX_CHARS));
+  const maxChars = sanitizeInt(options.maxChars, DEFAULT_MAX_CHARS, 1);
   const { reqStart, reqEnd } = normalizePageRange(options.pageStart, options.pageEnd);
   const warnings: string[] = [];
 
@@ -1271,7 +1284,6 @@ async function extractPdf(buf: Buffer, fileName: string, options: InternalExtrac
     const emptyOrScannedPages: number[] = [];
     let totalExtractedChars = 0;
     let actualEnd = reqStart;
-    let stoppedByCharBudget = false;
 
     for (let pageNum = reqStart; pageNum <= targetEnd; pageNum++) {
       const page = await pdf.getPage(pageNum);
@@ -1292,7 +1304,6 @@ async function extractPdf(buf: Buffer, fileName: string, options: InternalExtrac
         .trim();
 
       if (pages.length > 0 && totalExtractedChars + cleaned.length > maxChars) {
-        stoppedByCharBudget = true;
         break;
       }
 
@@ -1302,9 +1313,6 @@ async function extractPdf(buf: Buffer, fileName: string, options: InternalExtrac
         pages.push({ pageNumber: pageNum, text: cleaned, charCount: cleaned.length });
         totalExtractedChars += cleaned.length;
         actualEnd = pageNum;
-        if (pageNum < totalPages) {
-          stoppedByCharBudget = true;
-        }
         break;
       }
 
@@ -1321,7 +1329,7 @@ async function extractPdf(buf: Buffer, fileName: string, options: InternalExtrac
       warnings.push(`第 ${emptyOrScannedPages.join(', ')} 页未提取到文本层，可能为空白页或扫描图片页。`);
     }
 
-    const hasMore = stoppedByCharBudget ? actualEnd < totalPages : actualEnd < totalPages;
+    const hasMore = actualEnd < totalPages;
     const nextPage = hasMore ? actualEnd + 1 : null;
 
     return {
@@ -1483,7 +1491,7 @@ function resolveNotesSlidePath(reader: OoxmlArchiveReader, slidePath: string, ra
 
 function extractPptx(buf: Buffer, fileName: string, options: InternalExtractOptions): PptxExtractionResult {
   const reader = new OoxmlArchiveReader(buf);
-  const maxChars = Math.max(1, Math.floor(options.maxChars ?? DEFAULT_MAX_CHARS));
+  const maxChars = sanitizeInt(options.maxChars, DEFAULT_MAX_CHARS, 1);
   const { reqStart, reqEnd } = normalizePageRange(options.pageStart, options.pageEnd);
   const warnings: string[] = [];
 
@@ -2150,12 +2158,12 @@ function extractIpynb(buf: Buffer, fileName: string, options: InternalExtractOpt
 
 async function extractZip(buf: Buffer, fileName: string, options: InternalExtractOptions): Promise<FileExtractionResult> {
   const depth = options._recursionDepth ?? 0;
-  const maxZipEntries = Math.max(1, Math.floor(options.maxZipEntries ?? DEFAULT_MAX_ZIP_ENTRIES));
+  const maxZipEntries = sanitizeInt(options.maxZipEntries, DEFAULT_MAX_ZIP_ENTRIES, 1);
   const entries = parseZipCentralDirectory(buf, maxZipEntries);
   const warnings: string[] = [];
 
   if (!options.archiveEntry) {
-    const listLimit = Math.max(1, Math.floor(options.maxZipListEntries ?? DEFAULT_ZIP_LIST_LIMIT));
+    const listLimit = sanitizeInt(options.maxZipListEntries, DEFAULT_ZIP_LIST_LIMIT, 1);
     const sliced = entries.slice(0, listLimit).map((e): ZipEntryInfo => ({
       path: e.path,
       isDirectory: e.isDirectory,
@@ -2202,15 +2210,17 @@ async function extractZip(buf: Buffer, fileName: string, options: InternalExtrac
     throw new FileReaderError('ARCHIVE_ENTRY_IS_DIRECTORY', `压缩包内目标条目 "${matched.path}" 是目录而非文件。`);
   }
 
-  const maxArchiveEntryBytes = Math.max(
-    1,
-    Math.floor(options.maxArchiveEntryBytes ?? DEFAULT_MAX_ARCHIVE_ENTRY_BYTES),
-  );
+  const maxArchiveEntryBytes = sanitizeInt(options.maxArchiveEntryBytes, DEFAULT_MAX_ARCHIVE_ENTRY_BYTES, 1);
+  const explicitMaxBytes =
+    typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.floor(options.maxBytes)
+      : undefined;
   const guessedInnerFormat = detectFormatFromMetadataOnly(matched.path);
-  const effectiveEntryLimit =
-    guessedInnerFormat === 'image'
-      ? Math.min(maxArchiveEntryBytes, resolveSizeLimitBytes('image', options))
-      : maxArchiveEntryBytes;
+  const effectiveEntryLimit = Math.min(
+    maxArchiveEntryBytes,
+    explicitMaxBytes ?? Number.MAX_SAFE_INTEGER,
+    guessedInnerFormat === 'image' ? resolveSizeLimitBytes('image', options) : Number.MAX_SAFE_INTEGER,
+  );
 
   if (matched.uncompressedSize > effectiveEntryLimit) {
     return {
@@ -2232,9 +2242,10 @@ async function extractZip(buf: Buffer, fileName: string, options: InternalExtrac
     fileName: matched.path,
     mimeType: undefined,
     archiveEntry: undefined,
-    maxBytes: Math.min(
-      effectiveEntryLimit,
-      options.maxBytes ?? Number.MAX_SAFE_INTEGER,
+    maxBytes: explicitMaxBytes,
+    maxDocumentBytes: Math.min(
+      maxArchiveEntryBytes,
+      resolveSizeLimitBytes('pdf', { maxDocumentBytes: options.maxDocumentBytes }),
     ),
     _recursionDepth: depth + 1,
   });
@@ -2336,6 +2347,7 @@ async function extractFileContentInternal(
     fileName,
     mimeType: options.mimeType,
     detectedFormat,
+    errorCode: (options._recursionDepth ?? 0) > 0 ? 'ARCHIVE_ENTRY_TOO_LARGE' : 'FILE_TOO_LARGE',
     maxBytes: options.maxBytes,
     maxDocumentBytes: options.maxDocumentBytes,
     maxImageBytes: options.maxImageBytes,
@@ -2384,6 +2396,9 @@ export async function extractFileFromPath(
 ): Promise<FileExtractionResult> {
   const fileName = options.fileName ?? path.basename(filePath);
   const stat = await fs.stat(filePath);
+  if (!stat.isFile()) {
+    throw new FileReaderError('NOT_A_FILE', `目标路径 "${fileName}" 不是常规文件，无法提取内容。`);
+  }
   const maxPossibleBytes = Math.max(
     resolveSizeLimitBytes('pdf', options),
     resolveSizeLimitBytes('image', options),
