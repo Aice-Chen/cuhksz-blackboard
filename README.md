@@ -1,6 +1,6 @@
 # CUHKSZ Blackboard
 
-香港中文大学（深圳）Blackboard 课程信息读取与课件同步工具（版本 `0.2.0`），目标站点为 **https://bb.cuhk.edu.cn**。
+香港中文大学（深圳）Blackboard 课程信息读取与课件同步工具（版本 `0.2.1`），目标站点为 **https://bb.cuhk.edu.cn**。
 
 本项目采用单一代码库双运行模式架构：
 

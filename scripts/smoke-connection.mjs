@@ -28,7 +28,7 @@ try {
     }),
   );
 
-  assert.equal(client.getServerVersion().version, '0.2.0');
+  assert.equal(client.getServerVersion().version, '0.2.1');
 
   const tools = (await client.listTools()).tools;
   assert.equal(tools.some(t => t.name === 'finish_login'), false);

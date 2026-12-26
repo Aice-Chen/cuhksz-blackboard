@@ -55,10 +55,10 @@ const inContainerProbeScript = `
     }
     const data = await res.json();
     if (pathname.includes('oauth-authorization-server')) {
-      if (data.issuer !== 'https://blackboard.example.com') {
+      if (String(data.issuer || '').replace(/\/$/, '') !== 'https://blackboard.example.com') {
         throw new Error('Unexpected OAuth issuer: ' + data.issuer);
       }
-    } else if (data.resource !== 'https://blackboard.example.com/mcp') {
+    } else if (String(data.resource || '').replace(/\/$/, '') !== 'https://blackboard.example.com/mcp') {
       throw new Error('Unexpected protected resource URL at ' + pathname + ': ' + data.resource);
     }
   }

@@ -101,7 +101,7 @@ async function listenFetchSafeLoopback(
 
 function createTestMcpServerFactory() {
   return () => {
-    const mcp = new McpServer({ name: 'cuhksz-blackboard-test', version: '0.2.0' });
+    const mcp = new McpServer({ name: 'cuhksz-blackboard-test', version: '0.2.1' });
     mcp.registerTool(
       'echo_course_probe',
       {

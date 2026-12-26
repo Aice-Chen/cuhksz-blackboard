@@ -683,7 +683,7 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
         headers: {
           accept: 'application/json',
           'content-type': 'application/x-www-form-urlencoded',
-          'user-agent': 'cuhksz-blackboard-mcp/0.2.0',
+          'user-agent': 'cuhksz-blackboard-mcp/0.2.1',
         },
         body: tokenForm.toString(),
         redirect: 'error',
@@ -714,7 +714,7 @@ export class OwnerGitHubOAuthProvider implements OAuthServerProvider {
         headers: {
           authorization: `Bearer ${githubAccessToken}`,
           accept: 'application/vnd.github+json',
-          'user-agent': 'cuhksz-blackboard-mcp/0.2.0',
+          'user-agent': 'cuhksz-blackboard-mcp/0.2.1',
           'x-github-api-version': '2022-11-28',
         },
         redirect: 'error',

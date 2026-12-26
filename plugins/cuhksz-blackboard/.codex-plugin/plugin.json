@@ -1,6 +1,6 @@
 {
   "name": "cuhksz-blackboard",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Read CUHKSZ Blackboard courses, menus, Content, files, announcements, To Do, assignments, grades and calendar; incrementally download course materials locally.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
