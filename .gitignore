@@ -13,6 +13,7 @@ downloads/
 !.env.example
 !.env.*.example
 storage-state*.json
+attachment-secret*.json
 browser-profile/
 *.pem
 *.key

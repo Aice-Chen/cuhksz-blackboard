@@ -28,7 +28,7 @@
 | `src/course-readers.ts` / `src/course-parser.ts` / `src/dwr.ts` | 课程原生菜单（含 `My Grades`、`Calendar`、`Tools` 二级提示）、DWR AST 安全解码与 To Do 分页排序、作业评分/评语/Rubric/多次提交历史及 `attachmentRef` |
 | `src/grades.ts` | `My Grades` HTML 解析与可选 REST 成绩册列元数据合并，按原生 `contentId` 构造 `objectRef` |
 | `src/calendar.ts` | Blackboard 原生 JSON 日历查询（时间跨度校验、冷启动课程映射、按课程筛选与时间升序分页） |
-| `src/file-reader.ts` / `src/remote-files.ts` | 内存文档与多模态解析器（PDF、PPTX、DOCX、XLSX、IPYNB、ZIP、多编码文本、图片）及远程流式按需提取通道（同源白名单、逐跳重定向预检、大小上限拦截、200 MiB 有界 LRU `ephemeral-cache`、HMAC 签名 `attachmentRef`） |
+| `src/file-reader.ts` / `src/remote-files.ts` | 内存文档与多模态解析器（PDF、PPTX、DOCX、XLSX、IPYNB、ZIP、多编码文本、图片）及远程流式按需提取通道（同源白名单、逐跳重定向预检、大小上限拦截、200 MiB 有界 LRU `ephemeral-cache`、基于 `attachment-secret.json` 跨进程持久化的 HMAC 签名 `attachmentRef`） |
 | `src/download.ts` / `src/jobs.ts` | 本地流式增量下载、`.versions` 历史归档、单文件缓存命中免重扫（文件夹目标与异常缓存保持实时重扫）、进程内队列/信号取消与最近 5 条结束任务保留 |
 | `scripts/bundle.mjs` / `Dockerfile` | 双目标构建脚本（本地完整插件 + 无 Playwright 的 `build/server/server.mjs`）及 `node:22-bookworm-slim` 非 root（`10001:10001`）多阶段镜像定义 |
 | `.github/workflows/release.yml` / `scripts/smoke-container.mjs` | GitHub Actions 离线测试构建工作流与 `v*` 标签 GHCR 镜像发布流程（固定 Action commit SHA，推送前执行只读硬化容器运行态 `/health`、匿名 `/mcp` `401` 与 OAuth 元数据验收） |

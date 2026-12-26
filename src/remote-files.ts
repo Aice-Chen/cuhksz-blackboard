@@ -5,6 +5,7 @@ import { Blackboard, cachedCatalog, cachedCourses, looksLikeLogin } from './blac
 import { matchCourses, resolveCourse } from './api.js';
 import { extractDispositionFileName } from './http.js';
 import { nativeId } from './native.js';
+import { sessionLock } from './session.js';
 import { bootId, getDataDir, hash, readJson, writeJson } from './store.js';
 import { withSerial } from './concurrency.js';
 import {
@@ -185,6 +186,12 @@ function deriveHmacKey(rawSecret: string): Buffer {
     .digest();
 }
 
+const ATTACHMENT_SECRET_FILE = 'attachment-secret.json';
+
+interface PersistedAttachmentSecret {
+  secret?: unknown;
+}
+
 async function getAttachmentHmacKey(): Promise<Buffer> {
   const envSecret = process.env.STORAGE_ENCRYPTION_SECRET;
   if (envSecret && envSecret.length > 0) {
@@ -192,46 +199,68 @@ async function getAttachmentHmacKey(): Promise<Buffer> {
   }
 
   const dir = getDataDir();
-  const cfgPath = path.join(dir, 'config.json');
+  const secretPath = path.join(dir, ATTACHMENT_SECRET_FILE);
   const cached = memorySecretCache.get(dir);
-  if (cached) {
-    const cfgExists = await fs.stat(cfgPath).then(
+  if (cached?.persisted) {
+    const secretExists = await fs.stat(secretPath).then(
       () => true,
       () => false,
     );
-    if (cached.persisted && cfgExists) {
-      return deriveHmacKey(`local:${cached.secret}`);
-    }
-    if (!cached.persisted && !cfgExists) {
+    if (secretExists) {
       return deriveHmacKey(`local:${cached.secret}`);
     }
   }
 
   return withSerial(`attachment-secret:${dir}`, async () => {
-    const rawCfg = await readJson<Record<string, unknown> | undefined>(cfgPath, undefined);
-    if (rawCfg === undefined) {
-      // Do not create config.json on read-only operations when it does not exist on disk yet.
-      const memExisting = memorySecretCache.get(dir);
-      const secret = memExisting?.secret ?? crypto.randomBytes(32).toString('hex');
-      memorySecretCache.set(dir, { secret, persisted: false });
-      return deriveHmacKey(`local:${secret}`);
+    const existingDisk = await readJson<PersistedAttachmentSecret | undefined>(
+      secretPath,
+      undefined,
+    );
+    if (
+      typeof existingDisk?.secret === 'string' &&
+      /^[0-9a-f]{64}$/i.test(existingDisk.secret)
+    ) {
+      memorySecretCache.set(dir, { secret: existingDisk.secret, persisted: true });
+      return deriveHmacKey(`local:${existingDisk.secret}`);
     }
 
-    const existing = rawCfg.attachmentSecret;
-    if (typeof existing === 'string' && /^[0-9a-f]{64}$/i.test(existing)) {
-      memorySecretCache.set(dir, { secret: existing, persisted: true });
-      return deriveHmacKey(`local:${existing}`);
-    }
+    const release = await sessionLock('attachment-secret', 5_000);
+    try {
+      const rechecked = await readJson<PersistedAttachmentSecret | undefined>(
+        secretPath,
+        undefined,
+      );
+      if (
+        typeof rechecked?.secret === 'string' &&
+        /^[0-9a-f]{64}$/i.test(rechecked.secret)
+      ) {
+        memorySecretCache.set(dir, { secret: rechecked.secret, persisted: true });
+        return deriveHmacKey(`local:${rechecked.secret}`);
+      }
 
-    // Reuse in-memory secret if tokens were issued earlier in this process before config.json existed.
-    const memExisting = memorySecretCache.get(dir);
-    const generated = memExisting?.secret ?? crypto.randomBytes(32).toString('hex');
-    await writeJson(cfgPath, {
-      ...rawCfg,
-      attachmentSecret: generated,
-    });
-    memorySecretCache.set(dir, { secret: generated, persisted: true });
-    return deriveHmacKey(`local:${generated}`);
+      // Migrate legacy config.json attachmentSecret if present, without creating or modifying config.json.
+      const cfgPath = path.join(dir, 'config.json');
+      const rawCfg = await readJson<Record<string, unknown> | undefined>(cfgPath, undefined);
+      const legacySecret =
+        typeof rawCfg?.attachmentSecret === 'string' &&
+        /^[0-9a-f]{64}$/i.test(rawCfg.attachmentSecret)
+          ? rawCfg.attachmentSecret
+          : undefined;
+
+      const generated =
+        legacySecret ??
+        memorySecretCache.get(dir)?.secret ??
+        crypto.randomBytes(32).toString('hex');
+
+      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+      await writeJson(secretPath, { secret: generated });
+      await fs.chmod(secretPath, 0o600).catch(() => {});
+
+      memorySecretCache.set(dir, { secret: generated, persisted: true });
+      return deriveHmacKey(`local:${generated}`);
+    } finally {
+      await release();
+    }
   });
 }
 

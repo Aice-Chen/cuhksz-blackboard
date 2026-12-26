@@ -1066,6 +1066,78 @@ test('mode: local exposes full connection + download tools, filters courses, reu
         const readFileOut = JSON.parse(readFileCli.stdout);
         assert.equal(readFileOut.format, 'pdf');
         assert.equal(readFileOut.pages.length, 2);
+
+        // Build full dist/main.mjs bundle and test cross-process CLI execution WITHOUT config.json:
+        // 1) Bundled dist/main.mjs exits 0 with empty stderr (even if OAuth env vars are present, server.ts / push-session.ts must NOT auto-start).
+        // 2) Process 1 signs attachmentRef via `announcement`; Process 2 verifies `--ref` via `attachment-secret.json` without creating config.json!
+        await execFileAsync(process.execPath, [path.resolve('scripts/bundle.mjs')]);
+        const bundledMainPath = path.resolve('plugins/cuhksz-blackboard/dist/main.mjs');
+        const noConfigCliHome = path.join(rootTemp, 'no-config-cross-proc-cli-home');
+        await store.writeJson(path.join(noConfigCliHome, 'storage-state.json'), {
+          cookies: [
+            {
+              name: 'JSESSIONID',
+              value: fixture.validCookie,
+              domain: '127.0.0.1',
+              path: '/',
+              expires: -1,
+              httpOnly: true,
+              secure: false,
+              sameSite: 'Lax',
+            },
+          ],
+          origins: [],
+        });
+
+        const noConfigCliEnv = {
+          ...process.env,
+          BB_SYNC_HOME: noConfigCliHome,
+          BB_BASE_URL: fixture.baseUrl,
+          STORAGE_ENCRYPTION_SECRET: undefined,
+          // Deliberately populate OAuth env vars to prove bundled dist/main.mjs never auto-starts server.ts!
+          GITHUB_CLIENT_ID: 'should-not-start-http-server',
+          GITHUB_CLIENT_SECRET: 'should-not-start-http-server',
+          JWT_SIGNING_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        };
+        delete (noConfigCliEnv as Record<string, unknown>).STORAGE_ENCRYPTION_SECRET;
+
+        const proc1Ann = await execFileAsync(
+          process.execPath,
+          [bundledMainPath, 'announcement', '_18488_1:_114458_1'],
+          { env: noConfigCliEnv as NodeJS.ProcessEnv, timeout: 15_000 },
+        );
+        assert.equal(proc1Ann.stderr, '');
+        assert.equal(
+          await fs.stat(path.join(noConfigCliHome, 'config.json')).catch(() => null),
+          null,
+          'Read-only CLI announcement call must NOT create config.json',
+        );
+        assert.ok(
+          await fs.stat(path.join(noConfigCliHome, 'attachment-secret.json')).catch(() => null),
+          'attachment-secret.json must be persisted for cross-process verification',
+        );
+        const proc1Json = JSON.parse(proc1Ann.stdout);
+        const issuedRef = proc1Json.announcement.links.find((l: any) =>
+          l.name.endsWith('.pdf'),
+        )?.attachmentRef;
+        assert.ok(issuedRef?.startsWith('att1.'));
+
+        const proc2Read = await execFileAsync(
+          process.execPath,
+          [bundledMainPath, 'read-file', '--ref', issuedRef, '--page', '1-2'],
+          { env: noConfigCliEnv as NodeJS.ProcessEnv, timeout: 15_000 },
+        );
+        assert.equal(proc2Read.stderr, '');
+        assert.equal(
+          await fs.stat(path.join(noConfigCliHome, 'config.json')).catch(() => null),
+          null,
+          'Read-only CLI read-file --ref call must NOT create config.json',
+        );
+        const proc2Json = JSON.parse(proc2Read.stdout);
+        assert.equal(proc2Json.ok, true);
+        assert.equal(proc2Json.format, 'pdf');
+        assert.equal(proc2Json.pages.length, 2);
+        assert.ok(proc2Json.pages[0].text.includes('CIE6053 Architecture Lecture Notes'));
       } finally {
         await conn.close();
         await fixture.close();

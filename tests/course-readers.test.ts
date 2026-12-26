@@ -162,6 +162,6 @@ dwr.engine._remoteHandleCallback('0','0',{notifications:s0,errorMessage:null});`
     const b = await Blackboard.open();
     try { await assert.rejects(() => b.assignmentHtml(assignmentUrl(liveBase, '_1_1', '_20_1') + '&action=submit', '_1_1', '_20_1'), /只允许/); } finally { await b.close(); }
     assert.equal(mutationHits, 0);
-    assert.deepEqual((await fs.readdir(store.dataDir)).sort(), ['catalogs','config.json','courses.json','storage-state.json']);
+    assert.deepEqual((await fs.readdir(store.dataDir)).sort(), ['attachment-secret.json','catalogs','config.json','courses.json','storage-state.json']);
   } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
 });

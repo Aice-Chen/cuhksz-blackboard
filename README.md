@@ -16,7 +16,8 @@
 - 轻量服务端构建产物：`build/server/server.mjs`（不含 Playwright 依赖，供容器与远程 HTTP 服务直接运行）。
 - 默认运行数据目录：Windows 为 `%LOCALAPPDATA%\CUHKSZBlackboardSync\`，Linux 未设置环境变量时为 `~/.local/share/CUHKSZBlackboardSync`。可通过 `BB_SYNC_HOME` 切换至独立数据目录。
 - 数据文件构成：
-  - `config.json`：Blackboard 站点地址、本地下载根目录、课程目录映射、浏览器渠道及本地附件签名密钥。
+  - `config.json`：Blackboard 站点地址、本地下载根目录、课程目录映射与浏览器渠道。
+  - `attachment-secret.json`：本地按需附件引用（`attachmentRef`）的静态 HMAC 签名密钥（权限 `0600`，未配置 `STORAGE_ENCRYPTION_SECRET` 时跨进程复用，不主动创建 `config.json`）。
   - `storage-state.json`：学校登录会话（配置 `STORAGE_ENCRYPTION_SECRET` 时以 AES-256-GCM 原子加密落盘；本地专用浏览器状态位于 `browser-profile/`）。
   - `oauth/`（仅服务端模式）：加密持久化的动态注册客户端（`clients.json`）与刷新令牌（`tokens.json`）。
   - `courses.json` / `catalogs/`：课程列表（5 分钟内跨工具复用）与课程 Content 结构缓存，覆盖更新。

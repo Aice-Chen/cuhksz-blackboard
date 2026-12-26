@@ -934,7 +934,12 @@ function isDirectExecution(): boolean {
     return false;
   }
   try {
-    return path.resolve(entry) === path.resolve(fileURLToPath(import.meta.url));
+    const resolvedEntry = path.resolve(entry);
+    const resolvedSelf = path.resolve(fileURLToPath(import.meta.url));
+    return (
+      resolvedEntry === resolvedSelf &&
+      /(?:^|[\\/])server\.[cm]?[jt]s$/i.test(resolvedSelf)
+    );
   } catch {
     return false;
   }
