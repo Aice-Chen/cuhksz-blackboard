@@ -14,7 +14,8 @@ const store = await import('../src/store.js');
 const { CookieJar, CookieJarHttpClient, DEFAULT_USER_AGENT } = await import('../src/http.js');
 const session = await import('../src/session.js');
 const auth = await import('../src/auth.js');
-const { Blackboard } = await import('../src/blackboard.js');
+const { Blackboard, catalogFile } = await import('../src/blackboard.js');
+const { listResources } = await import('../src/api.js');
 const downloads = await import('../src/download.js');
 const jobs = await import('../src/jobs.js');
 
@@ -130,6 +131,50 @@ test('CookieJar enforces RFC 6265 host-only vs .domain, path prefix, Secure flag
   assert.deepEqual(jar.toStorageState().origins, [
     { origin: 'https://sts.cuhk.edu.cn', localStorage: [{ name: 'k', value: 'v' }] },
   ]);
+
+  // ADFS live renewal edge case: single response simultaneously sets MSISAuth on /adfs
+  // and expires legacy MSISAuth on /adfs/ls (must isolate by path regardless of header order).
+  for (const order of ['set-then-delete', 'delete-then-set'] as const) {
+    const adfsJar = new CookieJar({
+      cookies: [
+        {
+          name: 'MSISAuth',
+          value: 'old-ls-cookie',
+          domain: 'sts.cuhk.edu.cn',
+          path: '/adfs/ls',
+          expires: -1,
+          httpOnly: true,
+          secure: true,
+          sameSite: 'None',
+        },
+      ],
+    });
+    const setHeader = 'MSISAuth=new_adfs_val==; Path=/adfs; HttpOnly; Secure; SameSite=None';
+    const deleteLsHeader =
+      'MSISAuth=; Path=/adfs/ls; Expires=Thu, 01-Jan-1970 00:00:00 GMT; HttpOnly; Secure';
+    const headers =
+      order === 'set-then-delete' ? [setHeader, deleteLsHeader] : [deleteLsHeader, setHeader];
+
+    adfsJar.setCookiesFromHeaders('https://sts.cuhk.edu.cn/adfs/oauth2/authorize', headers);
+    assert.equal(
+      adfsJar.getCookieHeader('https://sts.cuhk.edu.cn/adfs/oauth2/authorize'),
+      'MSISAuth=new_adfs_val==',
+      `MSISAuth on /adfs must survive in order ${order}`,
+    );
+    assert.equal(
+      adfsJar.getCookieHeader('https://sts.cuhk.edu.cn/adfs/ls/'),
+      'MSISAuth=new_adfs_val==',
+      `/adfs/ls cookie was deleted while parent /adfs cookie still applies in order ${order}`,
+    );
+    assert.equal(
+      adfsJar.toStorageState().cookies.filter(c => c.name === 'MSISAuth').length,
+      1,
+    );
+    assert.equal(
+      adfsJar.toStorageState().cookies.find(c => c.name === 'MSISAuth')?.path,
+      '/adfs',
+    );
+  }
 });
 
 test('CookieJarHttpClient captures Set-Cookie across multi-hop 302 redirects, deletes expired cookies mid-chain, and isolates cross-origin cookies', async () => {
@@ -303,6 +348,23 @@ test('probeFileUrl resolves xid 302 + HEAD decoded fileName/size and falls back 
       return;
     }
 
+    // Case 3: Endpoint rejects HEAD with 405 AND ignores Range on GET, streaming infinite chunked 200 without Content-Length
+    if (u.pathname === '/bbcswebdav/files/ChunkedStream.pdf') {
+      if (req.method === 'HEAD') {
+        res.writeHead(405);
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': 'application/pdf',
+        'transfer-encoding': 'chunked',
+        etag: '"chunked-etag"',
+      });
+      res.write(Buffer.from('%PDF-chunk-0'));
+      // Intentionally do not call res.end() — probeFileUrl must abort socket first without hanging on body.cancel()
+      return;
+    }
+
     res.writeHead(404);
     res.end();
   });
@@ -337,6 +399,16 @@ test('probeFileUrl resolves xid 302 + HEAD decoded fileName/size and falls back 
     assert.equal(meta2.sizeBytes, 9_876_543);
     assert.equal(meta2.etag, '"zip-etag"');
     assert.equal(fullBytesWritten, 1);
+
+    const meta3 = await client.probeFileUrl(`${baseUrl}/bbcswebdav/files/ChunkedStream.pdf`, {
+      baseUrl,
+      timeout: 3_000,
+    });
+    assert.equal(meta3.redirected, false);
+    assert.equal(meta3.fileName, 'ChunkedStream.pdf');
+    assert.equal(meta3.mimeType, 'application/pdf');
+    assert.equal(meta3.sizeBytes, null);
+    assert.equal(meta3.etag, '"chunked-etag"');
 
     await client.dispose();
   } finally {
@@ -661,7 +733,75 @@ test('BB_ALLOWED_DOWNLOAD_ROOTS enforces sandbox allowlist and rejects symlink e
     process.platform === 'win32' ? 'junction' : 'dir',
   );
 
-  // 1. Sandbox validation
+  // 1. Sandbox validation (including missing config.json read-only listResources vs write rejection)
+  const noConfigHome = path.join(rootTemp, 'no-config-sandbox-home');
+  await withEnv(
+    {
+      BB_SYNC_HOME: noConfigHome,
+      BB_ALLOWED_DOWNLOAD_ROOTS: allowedDir,
+    },
+    async () => {
+      // With no config.json present, config().downloadRoot defaults to allowedRoots[0]
+      const defaultCfg = await store.config();
+      assert.equal(defaultCfg.downloadRoot, path.resolve(allowedDir));
+
+      const roCourse: Course = {
+        id: '_55_1',
+        code: 'CIE6016',
+        name: 'Read Only Course',
+        url: 'https://bb.cuhk.edu.cn/course',
+      };
+      const roResource: Resource = {
+        id: '_55_1:_10_1',
+        courseId: roCourse.id,
+        name: 'Note',
+        kind: 'page',
+        url: roCourse.url,
+        path: ['Note'],
+        body: 'Read-only check without config.json',
+      };
+      const roCatalog: Catalog = {
+        course: roCourse,
+        resources: [roResource],
+        scannedAt: new Date().toISOString(),
+        warnings: [],
+      };
+      await store.writeJson(path.join(noConfigHome, 'courses.json'), [roCourse]);
+      await store.writeJson(catalogFile(roCourse.id), roCatalog);
+
+      // Read-only listResources(refresh=false) and courseDirectory() must NOT throw without config.json
+      const resolvedDir = await downloads.courseDirectory(roCourse);
+      assert.ok(resolvedDir.startsWith(path.resolve(allowedDir)));
+      const listed = await listResources('CIE6016', false);
+      assert.equal(listed.total, 1);
+      assert.equal(listed.resources[0].downloaded, false);
+
+      // Even if config.json maps a course outside BB_ALLOWED_DOWNLOAD_ROOTS, read-only listResources still works,
+      // while ensureDirectory / downloadOne strictly block any filesystem write outside the allowlist!
+      await store.writeJson(path.join(noConfigHome, 'config.json'), {
+        baseUrl: 'https://bb.cuhk.edu.cn',
+        downloadRoot: outsideDir,
+        courseDirectories: { [roCourse.id]: path.join(outsideDir, 'CIE6016') },
+        browserChannel: 'msedge',
+      });
+      const listedOutside = await listResources('CIE6016', false);
+      assert.equal(listedOutside.total, 1);
+
+      await assert.rejects(
+        downloads.ensureDirectory(outsideDir, path.join(outsideDir, 'CIE6016')),
+        /BB_ALLOWED_DOWNLOAD_ROOTS/,
+      );
+      await assert.rejects(
+        downloads.downloadOne(
+          { baseUrl: 'https://bb.cuhk.edu.cn' } as any,
+          roResource,
+          roCatalog,
+        ),
+        /BB_ALLOWED_DOWNLOAD_ROOTS/,
+      );
+    },
+  );
+
   await withEnv(
     {
       BB_SYNC_HOME: serverHome,

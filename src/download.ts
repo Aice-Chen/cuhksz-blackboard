@@ -60,16 +60,15 @@ export function dispositionName(value: string | null): string | undefined {
 
 export async function courseDirectory(course: Course): Promise<string> {
   const cfg = await config();
-  const dir =
+  return (
     cfg.courseDirectories[course.id] ||
     cfg.courseDirectories[course.code] ||
     path.join(
       cfg.downloadRoot,
       safeName(course.term || 'Unspecified-Term'),
       `${safeName(course.code)}${course.id}`,
-    );
-  await assertAllowedDownloadPath(dir);
-  return dir;
+    )
+  );
 }
 
 // Reject symlinks/junctions within a destination tree, including dangling links,
@@ -299,6 +298,7 @@ async function downloadAttempt(
 
   const result = { id: resource.id, name: resource.name };
   const root = path.resolve(await courseDirectory(catalog.course));
+  await assertAllowedDownloadPath(root);
   const dir = inside(root, ...parentSegments(resource, catalog));
   await ensureDirectory(root, dir);
 

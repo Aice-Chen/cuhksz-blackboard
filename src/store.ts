@@ -294,9 +294,16 @@ export async function writeSessionState(
 
 export async function config(): Promise<Config> {
   const dir = getDataDir();
+  const allowedRoots = getAllowedDownloadRoots();
+  const defaultDownloadRoot =
+    allowedRoots?.[0] ??
+    (process.env.BB_RUNTIME_MODE === 'server'
+      ? path.join(dir, 'downloads')
+      : path.join(os.homedir(), 'Downloads', 'CUHKSZ-Courses'));
+
   return readJson<Config>(path.join(dir, 'config.json'), {
     baseUrl: 'https://bb.cuhk.edu.cn',
-    downloadRoot: path.join(os.homedir(), 'Downloads', 'CUHKSZ-Courses'),
+    downloadRoot: defaultDownloadRoot,
     courseDirectories: {},
     browserChannel: 'msedge',
   });

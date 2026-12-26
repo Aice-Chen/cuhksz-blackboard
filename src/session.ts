@@ -106,7 +106,7 @@ export async function verifySession(
   baseUrl: string,
 ): Promise<Verification> {
   try {
-    const response = await http.get(new URL(portal, baseUrl).href, { timeout: 10_000 });
+    const response = await http.get(new URL(portal, baseUrl).href, { timeout: 20_000 });
     try {
       const html = await response.text();
       if ([401, 403].includes(response.status()) || looksLikeLogin(html, response.url(), baseUrl)) {
@@ -380,7 +380,7 @@ function allowedLoginHop(url: URL, baseUrl: string): boolean {
 export async function restoreWithHttp(
   baseUrl: string,
   state: SessionState,
-  timeoutMs = 25_000,
+  timeoutMs = 45_000,
 ): Promise<Verification & { state: SessionState | null }> {
   const http = new CookieJarHttpClient({
     storageState: relevantState(state, baseUrl),
@@ -406,7 +406,7 @@ export async function restoreWithHttp(
       }
       const response = await http.get(url, {
         maxRedirects: 0,
-        timeout: Math.min(10_000, deadline - Date.now()),
+        timeout: Math.min(20_000, deadline - Date.now()),
       });
       try {
         if ([301, 302, 303, 307, 308].includes(response.status())) {

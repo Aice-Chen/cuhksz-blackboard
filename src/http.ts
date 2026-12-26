@@ -1030,10 +1030,12 @@ export class CookieJarHttpClient {
     };
 
     for (let hop = 0; ; hop++) {
+      let usedMethod: 'HEAD' | 'GET' = 'HEAD';
       let { raw, abortSocket } = await sendSingleProbeHop(currentUrl, 'HEAD');
 
       if (raw.status === 405 || raw.status === 501) {
         await raw.body?.cancel().catch(() => {});
+        usedMethod = 'GET';
         ({ raw, abortSocket } = await sendSingleProbeHop(currentUrl, 'GET', {
           Range: 'bytes=0-0',
         }));
@@ -1041,6 +1043,9 @@ export class CookieJarHttpClient {
 
       if (REDIRECT_STATUSES.has(raw.status)) {
         const location = raw.headers.get('location');
+        if (usedMethod === 'GET') {
+          abortSocket();
+        }
         await raw.body?.cancel().catch(() => {});
         if (!location) {
           throw new Error('文件探测重定向缺少 Location 目标。');
@@ -1062,11 +1067,13 @@ export class CookieJarHttpClient {
 
       const status = raw.status;
       const responseHeaders = raw.headers;
-      // Immediately cancel/abort any unread body stream so full content is never downloaded.
-      const declaredLength = Number(responseHeaders.get('content-length') || '0');
-      await raw.body?.cancel().catch(() => {});
-      if (status === 200 && declaredLength > 1024) {
+      if (usedMethod === 'GET' && status === 200) {
+        // Server ignored Range and started streaming full body (including chunked streams
+        // without Content-Length); abort the socket first so body.cancel() never blocks draining.
         abortSocket();
+        await raw.body?.cancel().catch(() => {});
+      } else if (usedMethod !== 'HEAD') {
+        await raw.body?.cancel().catch(() => {});
       }
 
       if (status === 401 || isLoginRedirectTarget(currentUrl)) {
