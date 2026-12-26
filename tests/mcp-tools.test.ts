@@ -20,6 +20,7 @@ process.env.BB_SYNC_HOME = path.join(rootTemp, 'initial-home');
 
 const store = await import('../src/store.js');
 const { createMcpServer, MCP_SERVER_VERSION } = await import('../src/mcp.js');
+const { canReuseCatalogForTargets } = await import('../src/jobs.js');
 const { pushLocalSession } = await import('../src/push-session.js');
 
 after(async () => {
@@ -203,6 +204,7 @@ interface BbFixtureState {
   portalHits: number;
   contentScanHits: number;
   closedCourseHits: number;
+  includeDynamicFolderChild: boolean;
   close: () => Promise<void>;
 }
 
@@ -223,6 +225,7 @@ async function startBlackboardFixture(): Promise<BbFixtureState> {
     portalHits: 0,
     contentScanHits: 0,
     closedCourseHits: 0,
+    includeDynamicFolderChild: false,
     close: async () => {},
   };
 
@@ -300,7 +303,29 @@ async function startBlackboardFixture(): Promise<BbFixtureState> {
         res.end('Unavailable');
         return;
       }
+      const contentId = u.searchParams.get('content_id') || '_10_1';
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      if (contentId === '_201_1') {
+        res.end(`
+          <a href="/webapps/login/?action=logout">Logout</a>
+          <ul id="content_listContainer">
+            <li id="contentListItem:_202_1">
+              <img class="item_icon" alt="Item" src="/images/ci/item.gif">
+              <h3>Week 2 Reading Note</h3>
+              <div class="details"><p>Read chapter 3 before lab.</p></div>
+            </li>
+            ${
+              state.includeDynamicFolderChild
+                ? `<li id="contentListItem:_203_1">
+                    <img class="item_icon" alt="File" src="/images/ci/file.gif">
+                    <h3><a href="/bbcswebdav/pid-203-dt-content-rid-503_1/xid-503_1">Week 2 Addendum</a></h3>
+                  </li>`
+                : ''
+            }
+          </ul>
+        `);
+        return;
+      }
       res.end(`
         <a href="/webapps/login/?action=logout">Logout</a>
         <ul id="content_listContainer">
@@ -311,6 +336,10 @@ async function startBlackboardFixture(): Promise<BbFixtureState> {
           <li id="contentListItem:_102_1">
             <img class="item_icon" alt="File" src="/images/ci/file.gif">
             <h3><a href="/bbcswebdav/pid-102-dt-content-rid-502_1/xid-502_1">Architecture Diagram</a></h3>
+          </li>
+          <li id="contentListItem:_201_1">
+            <img class="item_icon" alt="Content Folder" src="/images/ci/folder.gif">
+            <h3><a href="/webapps/blackboard/content/listContent.jsp?course_id=${cid}&content_id=_201_1">Week 2 Folder</a></h3>
           </li>
           <li id="contentListItem:_680004_1">
             <img class="item_icon" alt="Assignment" src="/images/ci/assign.gif">
@@ -496,6 +525,22 @@ dwr.engine._remoteHandleCallback('0','0',{notifications:s0,errorMessage:null});`
       return;
     }
 
+    // Dynamic child PDF added later inside Week 2 Folder (_201_1)
+    if (u.pathname === '/bbcswebdav/pid-203-dt-content-rid-503_1/xid-503_1') {
+      res.writeHead(200, {
+        'content-type': 'application/pdf',
+        'content-disposition': 'attachment; filename="Week2_Addendum.pdf"',
+        'content-length': String(pdfBuffer.length),
+        etag: '"pdf-addendum-v1"',
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      res.end(pdfBuffer);
+      return;
+    }
+
     res.writeHead(404);
     res.end('Not found');
   });
@@ -640,7 +685,8 @@ test('mode: server exposes exact 12 read-only channel tools, omits finish_login 
         });
         assert.ok(!resList1.isError);
         assert.equal(resList1.structuredContent, undefined);
-        assert.equal(fixture.contentScanHits, 1);
+        const scansAfterInitial = fixture.contentScanHits;
+        assert.ok(scansAfterInitial > 0);
         const resList1Text = (resList1.content as any[])[0].text as string;
         assert.ok(!resList1Text.includes(secretHostDlDir));
         assert.ok(!resList1Text.includes(leakedFilePath));
@@ -655,7 +701,11 @@ test('mode: server exposes exact 12 read-only channel tools, omits finish_login 
           arguments: { course_id: 'CIE6053' },
         });
         assert.ok(!resList2.isError);
-        assert.equal(fixture.contentScanHits, 1, 'Second list_resources must reuse cached catalog');
+        assert.equal(
+          fixture.contentScanHits,
+          scansAfterInitial,
+          'Second list_resources must reuse cached catalog',
+        );
         assert.equal(JSON.parse((resList2.content as any[])[0].text).cached, true);
 
         // get_resource: default refresh=false, probe_files=true, strips localFile
@@ -785,13 +835,13 @@ test('mode: local exposes full connection + download tools, filters courses, reu
         assert.ok(!todoList.isError);
         assert.equal(fixture.closedCourseHits, 0);
 
-        // Seed catalog cache via list_resources, then verify download_resource reuses cached catalog WITHOUT rescanning!
+        // Seed catalog cache via list_resources, then verify download_resource reuses cached catalog for leaf file WITHOUT rescanning!
         await conn.client.callTool({
           name: 'list_resources',
           arguments: { course_id: 'CIE6053' },
         });
         const scansBeforeDownload = fixture.contentScanHits;
-        assert.equal(scansBeforeDownload, 1);
+        assert.ok(scansBeforeDownload > 0);
 
         const dlJobRes = await conn.client.callTool({
           name: 'download_resource',
@@ -816,10 +866,112 @@ test('mode: local exposes full connection + download tools, filters courses, reu
         assert.equal(
           fixture.contentScanHits,
           scansBeforeDownload,
-          'download_resource must reuse cached catalog when target resource_id hits cache',
+          'download_resource must reuse cached catalog when target leaf file resource_id hits clean cache',
         );
 
-        // When target resource_id is NOT in cached catalog, jobs.ts falls back to live scan
+        // Unit boundary checks on canReuseCatalogForTargets (partial warnings, folder, expired page vs fresh page)
+        const sampleCourse = {
+          id: '_18488_1',
+          code: 'CIE6053',
+          name: 'CIE6053',
+          url: fixture.baseUrl,
+        };
+        const sampleCatalogBase = {
+          course: sampleCourse,
+          resources: [
+            {
+              id: '_18488_1:f1',
+              courseId: '_18488_1',
+              name: 'F',
+              kind: 'file' as const,
+              url: fixture.baseUrl,
+              path: ['F'],
+            },
+            {
+              id: '_18488_1:dir1',
+              courseId: '_18488_1',
+              name: 'D',
+              kind: 'folder' as const,
+              url: fixture.baseUrl,
+              path: ['D'],
+            },
+            {
+              id: '_18488_1:p1',
+              courseId: '_18488_1',
+              name: 'P',
+              kind: 'page' as const,
+              url: fixture.baseUrl,
+              path: ['P'],
+              body: 'note',
+            },
+          ],
+          scannedAt: new Date().toISOString(),
+          warnings: [] as string[],
+        };
+        assert.equal(canReuseCatalogForTargets(sampleCatalogBase, ['_18488_1:f1']), true);
+        assert.equal(canReuseCatalogForTargets(sampleCatalogBase, ['_18488_1:dir1']), false);
+        assert.equal(canReuseCatalogForTargets(sampleCatalogBase, ['_18488_1:p1']), true);
+        assert.equal(
+          canReuseCatalogForTargets(
+            {
+              ...sampleCatalogBase,
+              scannedAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+            },
+            ['_18488_1:p1'],
+          ),
+          false,
+        );
+        assert.equal(
+          canReuseCatalogForTargets(
+            { ...sampleCatalogBase, warnings: ['partial folder timeout'] },
+            ['_18488_1:f1'],
+          ),
+          false,
+        );
+
+        // Dynamic folder regression: add a new child file inside cached folder _18488_1:_201_1 on the server,
+        // then call download_resource on that folder ID -> MUST trigger live rescan and download the new child file!
+        fixture.includeDynamicFolderChild = true;
+        const scansBeforeFolderDl = fixture.contentScanHits;
+        const folderJobRes = await conn.client.callTool({
+          name: 'download_resource',
+          arguments: { course_id: 'CIE6053', resource_id: '_18488_1:_201_1' },
+        });
+        assert.ok(!folderJobRes.isError);
+        const folderJobId = JSON.parse((folderJobRes.content as any[])[0].text).id;
+        let finishedFolderJob: any;
+        for (let i = 0; i < 50; i++) {
+          finishedFolderJob = JSON.parse(
+            (
+              (
+                await conn.client.callTool({
+                  name: 'get_download_status',
+                  arguments: { job_id: folderJobId },
+                })
+              ).content as any[]
+            )[0].text,
+          );
+          if (['completed', 'partial', 'failed'].includes(finishedFolderJob.status)) {
+            break;
+          }
+          await new Promise(r => setTimeout(r, 50));
+        }
+        assert.equal(finishedFolderJob.status, 'completed');
+        assert.ok(
+          fixture.contentScanHits > scansBeforeFolderDl,
+          'download_resource on a folder ID must perform a live scan rather than reusing stale folder cache',
+        );
+        const newChildDownload = finishedFolderJob.results.find(
+          (r: any) => r.id === '_18488_1:_203_1',
+        );
+        assert.ok(newChildDownload, 'Newly added child file inside folder must be discovered and downloaded');
+        assert.equal(newChildDownload.status, 'downloaded');
+        assert.ok(newChildDownload.file.endsWith('Week2_Addendum.pdf'));
+        const newChildStat = await fs.stat(newChildDownload.file);
+        assert.equal(newChildStat.size, fixture.pdfBuffer.length);
+
+        // When target resource_id is NOT in cached catalog, jobs.ts also falls back to live scan
+        const scansBeforeMiss = fixture.contentScanHits;
         const missedJobRes = await conn.client.callTool({
           name: 'download_resource',
           arguments: { course_id: 'CIE6053', resource_id: '_18488_1:_missing_999_1' },
@@ -841,9 +993,8 @@ test('mode: local exposes full connection + download tools, filters courses, reu
           }
           await new Promise(r => setTimeout(r, 50));
         }
-        assert.equal(
-          fixture.contentScanHits,
-          scansBeforeDownload + 1,
+        assert.ok(
+          fixture.contentScanHits > scansBeforeMiss,
           'Uncached resource_id must trigger live course scan',
         );
 

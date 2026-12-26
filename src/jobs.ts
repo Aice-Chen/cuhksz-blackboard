@@ -281,6 +281,47 @@ async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export const CATALOG_REUSE_MAX_AGE_MS = 5 * 60 * 1000;
+
+export function canReuseCatalogForTargets(
+  cached: Catalog | undefined,
+  resourceIds: readonly string[],
+  maxAgeMs = CATALOG_REUSE_MAX_AGE_MS,
+): cached is Catalog {
+  if (!cached || resourceIds.length === 0 || cached.warnings.length > 0) {
+    return false;
+  }
+
+  let hasPageTarget = false;
+  for (const rid of resourceIds) {
+    const target = cached.resources.find(r => r.id === rid);
+    if (!target) {
+      return false;
+    }
+    // Downloading a folder must always perform a live scan so newly uploaded descendants
+    // or previously unvisited subfolders are never missed.
+    if (target.kind === 'folder') {
+      return false;
+    }
+    if (target.kind === 'page') {
+      hasPageTarget = true;
+    }
+  }
+
+  if (hasPageTarget) {
+    const scannedMs = Date.parse(cached.scannedAt);
+    if (Number.isNaN(scannedMs)) {
+      return false;
+    }
+    const ageMs = Date.now() - scannedMs;
+    if (ageMs > maxAgeMs || ageMs < -60_000) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 async function resolveCourseAndCatalogForJob(
   client: Blackboard,
   courseId: string,
@@ -299,7 +340,7 @@ async function resolveCourseAndCatalogForJob(
           : undefined;
     if (candidateId) {
       const cached = await cachedCatalog(candidateId);
-      if (cached && resourceIds.every(rid => cached.resources.some(r => r.id === rid))) {
+      if (canReuseCatalogForTargets(cached, resourceIds)) {
         return { course: cached.course, catalog: cached };
       }
     }
@@ -307,7 +348,7 @@ async function resolveCourseAndCatalogForJob(
     const course = await findCourse(client, courseId);
     if (course.id !== candidateId) {
       const cachedById = await cachedCatalog(course.id);
-      if (cachedById && resourceIds.every(rid => cachedById.resources.some(r => r.id === rid))) {
+      if (canReuseCatalogForTargets(cachedById, resourceIds)) {
         return { course, catalog: cachedById };
       }
     }

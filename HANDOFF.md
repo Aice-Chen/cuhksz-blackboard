@@ -29,8 +29,9 @@
 | `src/grades.ts` | `My Grades` HTML 解析与可选 REST 成绩册列元数据合并，按原生 `contentId` 构造 `objectRef` |
 | `src/calendar.ts` | Blackboard 原生 JSON 日历查询（时间跨度校验、冷启动课程映射、按课程筛选与时间升序分页） |
 | `src/file-reader.ts` / `src/remote-files.ts` | 内存文档与多模态解析器（PDF、PPTX、DOCX、XLSX、IPYNB、ZIP、多编码文本、图片）及远程流式按需提取通道（同源白名单、逐跳重定向预检、大小上限拦截、200 MiB 有界 LRU `ephemeral-cache`、HMAC 签名 `attachmentRef`） |
-| `src/download.ts` / `src/jobs.ts` | 本地流式增量下载、`.versions` 历史归档、单资源缓存命中免整课重扫优化、进程内队列/信号取消与最近 5 条结束任务保留 |
+| `src/download.ts` / `src/jobs.ts` | 本地流式增量下载、`.versions` 历史归档、单文件缓存命中免重扫（文件夹目标与异常缓存保持实时重扫）、进程内队列/信号取消与最近 5 条结束任务保留 |
 | `scripts/bundle.mjs` / `Dockerfile` | 双目标构建脚本（本地完整插件 + 无 Playwright 的 `build/server/server.mjs`）及 `node:22-bookworm-slim` 非 root（`10001:10001`）多阶段镜像定义 |
+| `.github/workflows/release.yml` / `scripts/smoke-container.mjs` | GitHub Actions 离线测试构建工作流与 `v*` 标签 GHCR 镜像发布流程（固定 Action commit SHA，推送前执行只读硬化容器运行态 `/health`、匿名 `/mcp` `401` 与 OAuth 元数据验收） |
 | `tests/` | 10 个自动化测试套件（含 `http-store`、`file-reader`、`channel-readers`、`oauth-server`、`mcp-tools` 等离线端到端回归） |
 
 ## 3. `vps-us` 跨 IP 会话续期隔离实测记录（2026-12-26）
@@ -79,7 +80,8 @@
 
 1. **镜像构建与分发**：
    - `Dockerfile` 使用固定摘要的 `node:22-bookworm-slim` 多阶段构建，仅将编译后的 `build/server/server.mjs` 复制入运行镜像，以 `10001:10001`（`mcp`）非 root 用户运行。
-   - 遵循 `Server-ops/scripts/deploy.sh` 只拉取远程镜像（不现场编译源码）的约定，通过 GitHub Actions 构建并推送 `ghcr.io/aice-chen/cuhksz-blackboard:v0.2.0`，在 `Server-ops` 的 `compose.yaml` 中固定 `版本@sha256:摘要`。因本代码仓为私有，首次发布后需在 GitHub Package 设置中将镜像包设为 Public（镜像内不含密钥或个人数据），或在服务器配置只读 `read:packages` 拉取凭据。
+   - `.github/workflows/release.yml` 在每次提交与 Pull Request 时执行离线 `check`、`test`、`build` 与 `smoke-connection.mjs`；推送 `v*` 标签时通过固定 commit SHA 的 Buildx Action 构建 `linux/amd64` 镜像，先由 `scripts/smoke-container.mjs` 在只读根文件系统、丢弃全部 Linux Capabilities 的硬化容器内完成 `/health`（`200 ok`）、匿名 `/mcp`（`401` 含 `resource_metadata`）与三处 OAuth 元数据端点（`200`）验收，通过后再推送至 `ghcr.io/aice-chen/cuhksz-blackboard:<tag>`。
+   - 遵循 `Server-ops/scripts/deploy.sh` 只拉取远程镜像（不现场编译源码）的约定，在 `Server-ops` 的 `compose.yaml` 中固定 `版本@sha256:摘要`。因本代码仓为私有，首次发布后需在 GitHub Package 设置中将镜像包设为 Public（镜像内不含密钥或个人数据），或在服务器配置只读 `read:packages` 拉取凭据。
 2. **目录权限隔离与备份排除**：
    - `deploy.sh` 每次执行会将 `/srv/data/blackboard` 顶层目录设为 `0755`。为确保加密会话与 OAuth 状态目录保持 `0700`（属主 `10001:10001`），`compose.yaml` 挂载 `/srv/data/blackboard:/data` 时应设置 `BB_SYNC_HOME=/data/state`，并将 `/srv/data/blackboard/state/ephemeral-cache` 列入 `Server-ops/scripts/backup-excludes.txt`。
 3. **分步门控（防每日体检误告警）**：

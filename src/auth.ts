@@ -43,10 +43,6 @@ export interface LoginState {
 
 const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
-function getFinishFile(): string {
-  return path.join(getDataDir(), 'finish-login');
-}
-
 function isServerRuntime(): boolean {
   return process.env.BB_RUNTIME_MODE === 'server';
 }
@@ -198,9 +194,7 @@ export async function beginLogin() {
       };
     }
 
-    const finishFile = getFinishFile();
     const currentLoginFile = getLoginFile();
-    await fs.unlink(finishFile).catch(() => {});
     const startedAt = new Date().toISOString();
     await writeJson(currentLoginFile, { status: 'opening', startedAt });
 
@@ -246,19 +240,6 @@ export async function beginLogin() {
   }
 }
 
-export async function finishLogin() {
-  // Compatibility with older callers; successful login no longer needs this signal.
-  const { login } = await loginProgress();
-  if (!['opening', 'waiting'].includes(login.status)) {
-    return login;
-  }
-  await fs.writeFile(getFinishFile(), 'finish');
-  return {
-    ...login,
-    message: '正在自动检查登录，成功后自动保存。',
-  };
-}
-
 export async function loginWorker(
   options: { headless?: boolean; timeoutMs?: number; pollMs?: number } = {},
 ): Promise<void> {
@@ -276,7 +257,6 @@ export async function loginWorker(
   let context: import('playwright').BrowserContext | undefined;
   const startedAt = new Date().toISOString();
   let channel: Config['browserChannel'] = 'msedge';
-  const finishFile = getFinishFile();
 
   const update = (state: Partial<LoginState>) =>
     writeJson(getLoginFile(), {
@@ -359,12 +339,7 @@ export async function loginWorker(
         }
       }
 
-      const requested = Boolean(await fs.stat(finishFile).catch(() => undefined));
-      if (requested) {
-        await fs.unlink(finishFile).catch(() => {});
-      }
-
-      if ((ready || requested) && Date.now() >= nextCheck) {
+      if (ready && Date.now() >= nextCheck) {
         const result = await verifySession(context.request, cfg.baseUrl);
         if (result.authenticated) {
           const nextState = (await context.storageState({
@@ -395,7 +370,6 @@ export async function loginWorker(
       error: formatLoginWorkerError(error, channel),
     });
   } finally {
-    await fs.unlink(finishFile).catch(() => {});
     if (context) {
       try {
         await context.close();
