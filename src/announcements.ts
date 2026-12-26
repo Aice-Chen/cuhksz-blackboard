@@ -3,6 +3,7 @@ import { getCachedOrLiveCourses, resolveCourse } from './api.js';
 import { announcementUrl, parseAnnouncements } from './announcement-parser.js';
 import { forEachConcurrent } from './concurrency.js';
 import { createAttachmentRef } from './remote-files.js';
+import type { EnrichedCourse } from './parse.js';
 import { LoginRequired, type Announcement, type AnnouncementLink, type Course } from './types.js';
 
 export interface EnrichedAnnouncementLink extends AnnouncementLink {
@@ -108,7 +109,20 @@ export async function readCourseAnnouncements(
   };
 }
 
-export async function listAnnouncements(courseId?: string, offset = 0, limit = 50) {
+export interface ListAnnouncementsOptions {
+  onlyAvailable?: boolean;
+}
+
+export function inferCourseIdFromAnnouncementId(announcementId: string): string | undefined {
+  return announcementId.trim().match(/^(_\d+_\d+):_\d+_\d+$/)?.[1];
+}
+
+export async function listAnnouncements(
+  courseId?: string,
+  offset = 0,
+  limit = 50,
+  options: ListAnnouncementsOptions = {},
+) {
   if (
     !Number.isInteger(offset) ||
     offset < 0 ||
@@ -120,9 +134,12 @@ export async function listAnnouncements(courseId?: string, offset = 0, limit = 5
   }
   const client = await Blackboard.open();
   try {
-    const courses: Course[] = courseId
+    let courses: Course[] = courseId
       ? [await resolveCourse(client, courseId)]
       : (await getCachedOrLiveCourses(client)).courses;
+    if (!courseId && options.onlyAvailable) {
+      courses = courses.filter(c => (c as EnrichedCourse).available !== false);
+    }
 
     const results: Awaited<ReturnType<typeof readCourseAnnouncements>>[] = new Array(
       courses.length,
@@ -174,13 +191,20 @@ export async function listAnnouncements(courseId?: string, offset = 0, limit = 5
   }
 }
 
-export async function getAnnouncement(courseId: string, announcementId: string) {
-  if (!courseId || !announcementId) {
-    throw new Error('需要 course_id 和公告列表返回的 announcement_id。');
+export async function getAnnouncement(courseId: string | undefined, announcementId: string) {
+  if (!announcementId?.trim()) {
+    throw new Error('需要公告列表返回的 announcement_id。');
+  }
+  const effectiveCourseId =
+    courseId?.trim() || inferCourseIdFromAnnouncementId(announcementId);
+  if (!effectiveCourseId) {
+    throw new Error(
+      '需要 course_id 和公告列表返回的 announcement_id（或直接传入 "_课程ID_:_公告ID_" 格式的完整 announcement_id）。',
+    );
   }
   const client = await Blackboard.open();
   try {
-    const course = await resolveCourse(client, courseId);
+    const course = await resolveCourse(client, effectiveCourseId);
     const id = announcementId.startsWith(course.id + ':')
       ? announcementId
       : /^_\d+_\d+$/.test(announcementId)

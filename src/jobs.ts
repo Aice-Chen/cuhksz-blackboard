@@ -1,11 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { Blackboard, findCourse } from './blackboard.js';
+import { Blackboard, cachedCatalog, cachedCourses, findCourse } from './blackboard.js';
+import { matchCourses } from './api.js';
 import { bootId, getDataDir, isOwnerAlive, lock, readJson, writeJson } from './store.js';
 import { courseDirectory, downloadOne, ensureDirectory, selectedResources } from './download.js';
 import { launchWorker } from './processes.js';
-import { LoginRequired, type Job } from './types.js';
+import { LoginRequired, type Catalog, type Course, type Job } from './types.js';
 import { forEachConcurrent, withSerial } from './concurrency.js';
 import { errorMessage } from './errors.js';
 
@@ -280,6 +281,43 @@ async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+async function resolveCourseAndCatalogForJob(
+  client: Blackboard,
+  courseId: string,
+  resourceIds?: string[],
+): Promise<{ course: Course; catalog: Catalog }> {
+  if (resourceIds && resourceIds.length > 0) {
+    const known = matchCourses(await cachedCourses(), courseId);
+    if (known.length > 1) {
+      throw new Error('课程代码对应多个学期，请使用课程 ID。');
+    }
+    const candidateId =
+      known.length === 1
+        ? known[0].id
+        : /^_\d+_\d+$/.test(courseId)
+          ? courseId
+          : undefined;
+    if (candidateId) {
+      const cached = await cachedCatalog(candidateId);
+      if (cached && resourceIds.every(rid => cached.resources.some(r => r.id === rid))) {
+        return { course: cached.course, catalog: cached };
+      }
+    }
+
+    const course = await findCourse(client, courseId);
+    if (course.id !== candidateId) {
+      const cachedById = await cachedCatalog(course.id);
+      if (cachedById && resourceIds.every(rid => cachedById.resources.some(r => r.id === rid))) {
+        return { course, catalog: cachedById };
+      }
+    }
+    return { course, catalog: await client.scan(course) };
+  }
+
+  const course = await findCourse(client, courseId);
+  return { course, catalog: await client.scan(course) };
+}
+
 export async function runJob(id: string, options: JobRunOptions = {}): Promise<void> {
   const file = jobFile(id);
   const job = await getJob(id);
@@ -305,8 +343,11 @@ export async function runJob(id: string, options: JobRunOptions = {}): Promise<v
       }
 
       try {
-        const course = await findCourse(client, courseId);
-        const catalog = await client.scan(course);
+        const { course, catalog } = await resolveCourseAndCatalogForJob(
+          client,
+          courseId,
+          job.resourceIds,
+        );
         job.warnings.push(...catalog.warnings.map(w => `${course.code}: ${w}`));
         const root = await courseDirectory(course);
         await ensureDirectory(root, root);

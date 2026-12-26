@@ -6,6 +6,7 @@ import { assignmentContentId, assignmentRef, assignmentUrl, nativeId } from './n
 import { decodeDwr } from './dwr.js';
 import { forEachConcurrent } from './concurrency.js';
 import { createAttachmentRef } from './remote-files.js';
+import type { EnrichedCourse } from './parse.js';
 import { LoginRequired, type Course } from './types.js';
 import { errorMessage } from './errors.js';
 
@@ -293,7 +294,16 @@ function dueTimestampOrInfinity(dueAt: string | null | undefined): number {
   return Number.isNaN(ms) ? Number.POSITIVE_INFINITY : ms;
 }
 
-export async function listTodo(courseId?: string, offset = 0, limit = 100) {
+export interface ListTodoOptions {
+  onlyAvailable?: boolean;
+}
+
+export async function listTodo(
+  courseId?: string,
+  offset = 0,
+  limit = 100,
+  options: ListTodoOptions = {},
+) {
   if (
     !Number.isInteger(offset) ||
     offset < 0 ||
@@ -306,9 +316,12 @@ export async function listTodo(courseId?: string, offset = 0, limit = 100) {
 
   const b = await Blackboard.open();
   try {
-    const courses: Course[] = courseId
+    let courses: Course[] = courseId
       ? [await resolveCourse(b, courseId)]
       : (await getCachedOrLiveCourses(b)).courses;
+    if (!courseId && options.onlyAvailable) {
+      courses = courses.filter(c => (c as EnrichedCourse).available !== false);
+    }
 
     const results: any[] = new Array(courses.length);
     await forEachConcurrent(courses, 4, async (course, index) => {

@@ -8,14 +8,14 @@ await client.connect(new StdioClientTransport({ command: process.execPath, args:
 async function call(name, args = {}) {
   const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 120000 });
   if (result.isError) throw new Error(`${name}: ${result.content.filter(c => c.type === 'text').map(c => c.text).join(' ')}`);
-  return result.structuredContent;
+  return result.structuredContent ?? JSON.parse(result.content.find(c => c.type === 'text').text);
 }
 try {
   const tools = (await client.listTools()).tools;
   for (const name of ['list_course_entries', 'get_resource', 'list_todo', 'get_assignment']) {
     assert.equal(tools.find(t => t.name === name)?.annotations?.readOnlyHint, true, name);
   }
-  assert.equal(client.getServerVersion().version, '0.1.8');
+  assert.equal(client.getServerVersion().version, '0.2.0');
   if (process.argv.includes('--tools-only')) {
     const cached = await call('list_courses', { refresh: false });
     console.log(JSON.stringify({ version: client.getServerVersion().version, discovery: 'passed', cachedCourseCount: cached.courses.length }));

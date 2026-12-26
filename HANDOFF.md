@@ -1,169 +1,104 @@
-# CUHKSZ Blackboard 交接
+# CUHKSZ Blackboard 工程交接与架构记录
 
-更新日期：2026-11-11（Asia/Singapore，UTC+08:00）。
+更新日期：2026-12-26（Asia/Singapore，UTC+08:00）。
 
-## 1. 接手范围
+## 1. 当前版本与基线范围
 
-- 用户已同意：建立本地 Git、推送独立私有 GitHub 仓库、补齐交接资料，交给 Claude 继续。
-- 应用仓库：`https://github.com/Aice-Chen/cuhksz-blackboard`。
-- 当前本机目录：`D:\Project\BBContentDownload`。
-- 当前可用版本：**0.1.8，本地 stdio MCP + CLI + 账户面板**。
-- Git 基线标签：`v0.1.8`，对应现有功能和本次交接文档。
-- 交接准备不改变业务代码、已安装插件、登录态、课件或 VPS 配置。
-- 下一阶段是保持本地兼容的服务器适配。尚未实现 HTTP MCP、对外 OAuth、Docker 构建、VPS 部署或远程交互登录。
-- 用户希望云端随时查询、以后能够定时运行，并能供不同 agent 使用。具体定时频率及服务器课件同步方式尚未决定，不创建计划任务或部署 Syncthing。
+- 应用仓库：`https://github.com/Aice-Chen/cuhksz-blackboard`（私有）。
+- 本机开发目录：`E:\Project\Dev\BBContentDownload`。
+- 当前版本：**`0.2.0`（本地 stdio MCP / CLI / 账户面板 + 远程无状态 Streamable HTTP MCP / GitHub Owner OAuth 2.1 / 会话安全推送与多阶段容器构建）**。
+- 演进关系：在 `v0.1.8` 本地插件基线上，完成了纯 Node 原生 HTTP 会话栈替换、只读信息通道扩展（成绩单、日历、远程文件按需解析、富文本与课程元数据增强）、双模 MCP 工具隔离、OAuth 2.1 认证网关及容器化打包，同时保持既有资源 ID、本地下载目录与下载收据格式兼容。
+- 职责边界：本仓库管理应用源码、单元与协议集成测试、插件与服务端构建脚本及 `Dockerfile`；VPS 编排配置（Compose、Caddy、密钥模板、备份排除项与上线流程）统一由 [Aice-Chen/Server-ops](https://github.com/Aice-Chen/Server-ops) 管理。
 
-## 2. 已确定的产品设计
+## 2. 代码地图（`0.2.0`）
 
-让 agent 按 BB 原生结构发现和读取课程信息，包括课程菜单、Content、公告、To Do、作业详情；按用户指定的资源或课程增量下载 Content。
-
-老师的信息组织不同，因此仅做结构解析，不做语义识别、聚合或推断任务数据库。Content 和 To Do 可以指向同一作业；依据原生课程/内容 ID 和相同链接关联，不依据标题。系统字段与正文分开，保留来源、读取时间、完整性和未知状态。
-
-长期约束及只读边界见 AGENTS.md；工具用法见 README。无需先重写解析器或更换存储技术。
-
-## 3. 代码地图
-
-| 文件 | 职责与注意事项 |
+| 文件 | 职责与关键约束 |
 |---|---|
-| `src/cli.ts` | CLI 入口；`mcp`、`_login`、`_worker` 也从这里启动 |
-| `src/mcp.ts` | 工具注册、账户 UI 资源、stdio 连接目前在同一个 `serve()` 中 |
-| `src/api.ts` | 课程/资源 API、下载状态装配、路径配置 |
-| `src/blackboard.ts` | HTTP 会话、课程/Content 读取、登录恢复后重试；课程列表仍有 headless 浏览器回退 |
-| `src/session.ts` | 会话验证、Cookie 持久化与并发合并、严格限制的 HTTP SSO 恢复 |
-| `src/auth.ts` | 连接状态、启动交互登录、持久 Edge profile、登录进度 |
-| `src/parse.ts` / `native.ts` | Content 解析、原生对象引用与安全查看地址 |
-| `src/announcements.ts` / `announcement-parser.ts` | 实时公告列表、分页、全文 |
-| `src/course-readers.ts` / `course-parser.ts` / `dwr.ts` | 菜单、To Do、作业详情，安全解析 DWR AST |
-| `src/download.ts` | 流式下载、校验、路径限制、旧版本保留、收据 |
-| `src/jobs.ts` / `processes.ts` | 下载任务、4 并发、后台子进程、历史保留 |
-| `src/store.ts` / `concurrency.ts` / `maintenance.ts` | 数据路径、原子 JSON 写入、PID 文件锁、串行协调、有限清理 |
-| `src/ui/connection.*` | 账户连接面板 |
-| `scripts/bundle.mjs` | 构建到插件 `dist/`，复制 Playwright 依赖 |
-| `tests/` | Node test runner + tsx，本地 HTTP fixture，无学校凭据依赖 |
-| `.agents/plugins/marketplace.json` / `plugins/cuhksz-blackboard/` | 本地 marketplace、manifest、MCP 配置和使用 skill |
+| `src/mcp.ts` | 双模 MCP 服务工厂 `createMcpServer({ mode })` 与 stdio `serve()`；`server` 模式精确暴露 12 个只读工具并剔除宿主机路径，普通工具仅返回单份文本块，图片提取返回原生 MCP `image` 内容块 |
+| `src/server.ts` | 无状态 Streamable HTTP MCP 服务（`/mcp`）、`/health` 只读目录可用性探针、双路径 RFC 9728 资源元数据、`POST /admin/session` 隔离验证会话写入及可选 `HC_BB_SESSION_URL` 三态心跳 |
+| `src/oauth.ts` | `OwnerGitHubOAuthProvider`：OAuth 2.1 PKCE（`S256`）、RFC 7591 动态客户端注册（`client_secret` 不过期，孤儿客户端淘汰）、GitHub `id` + `login` 双重白名单、默认 JWT `aud` 绑定及 AES-256-GCM 加密持久化 |
+| `src/push-session.ts` | 本机到远程服务端的会话推送模块（仅允许 `https:` 或 `127.0.0.1` / `localhost` 环回 `http:`，禁止跟随重定向） |
+| `src/cli.ts` | 统一命令行入口，覆盖本地查询、按需文件读取（`read-file`）、成绩（`grades`）、日历（`calendar`）、会话推送（`push-session`）、本地下载、stdio `mcp` 与 `serve-http` |
+| `src/http.ts` | 基于 Node 22 原生 `fetch` 的 `CookieJar` 与 `CookieJarHttpClient`（RFC 6265 域/路径匹配、逐跳 `Set-Cookie` 捕获、跨源敏感头剥离、文件 `HEAD`/`Range` 探测与流式传输），日常查询与恢复无需 Playwright |
+| `src/store.ts` | 运行目录解析、原子 JSON 写入、`(pid, bootId)` 复合锁、启动残留清理、`BB_ALLOWED_DOWNLOAD_ROOTS` 路径边界校验及 `STORAGE_ENCRYPTION_SECRET` AES-256-GCM 会话加解密 |
+| `src/session.ts` / `src/auth.ts` | 会话校验、并发差异合并保存、纯 HTTP 学校 ADFS SSO 静默恢复、三态健康度（`healthy` / `degraded_upstream` / `reauth_required`）；Playwright 仅在本地 `loginWorker` 交互登录时延迟加载 |
+| `src/blackboard.ts` / `src/api.ts` | Blackboard HTTP 会话封装、门户 HTML + `refreshAjaxModule` 纯 HTTP 课程发现、5 分钟课程缓存复用、Content 扫描与探测元数据装配 |
+| `src/parse.ts` / `src/native.ts` | 课程学期（含 CUHKSZ 四位学期码如 `2610`）/教师/角色/开放状态解析、消除 `:link` 重复节点的单节点 Content 建模、富文本表格/列表缩进保留及 VeriGuide/Zoom/Panopto LTI 识别 |
+| `src/announcements.ts` / `src/announcement-parser.ts` | 实时公告列表、复合 ID 自动推断课程、单条命中提前停止翻页及托管附件签名 `attachmentRef` 签发 |
+| `src/course-readers.ts` / `src/course-parser.ts` / `src/dwr.ts` | 课程原生菜单（含 `My Grades`、`Calendar`、`Tools` 二级提示）、DWR AST 安全解码与 To Do 分页排序、作业评分/评语/Rubric/多次提交历史及 `attachmentRef` |
+| `src/grades.ts` | `My Grades` HTML 解析与可选 REST 成绩册列元数据合并，按原生 `contentId` 构造 `objectRef` |
+| `src/calendar.ts` | Blackboard 原生 JSON 日历查询（时间跨度校验、冷启动课程映射、按课程筛选与时间升序分页） |
+| `src/file-reader.ts` / `src/remote-files.ts` | 内存文档与多模态解析器（PDF、PPTX、DOCX、XLSX、IPYNB、ZIP、多编码文本、图片）及远程流式按需提取通道（同源白名单、逐跳重定向预检、大小上限拦截、200 MiB 有界 LRU `ephemeral-cache`、HMAC 签名 `attachmentRef`） |
+| `src/download.ts` / `src/jobs.ts` | 本地流式增量下载、`.versions` 历史归档、单资源缓存命中免整课重扫优化、进程内队列/信号取消与最近 5 条结束任务保留 |
+| `scripts/bundle.mjs` / `Dockerfile` | 双目标构建脚本（本地完整插件 + 无 Playwright 的 `build/server/server.mjs`）及 `node:22-bookworm-slim` 非 root（`10001:10001`）多阶段镜像定义 |
+| `tests/` | 10 个自动化测试套件（含 `http-store`、`file-reader`、`channel-readers`、`oauth-server`、`mcp-tools` 等离线端到端回归） |
 
-## 4. 0.1.8 的登录恢复
+## 3. `vps-us` 跨 IP 会话续期隔离实测记录（2026-12-26）
 
-此前两个问题已修复：普通请求更新的 Cookie 没有写回；BB 过期后没有尝试复用仍有效的学校 SSO。
+以下为 2026-12-26 在 `vps-us`（Ubuntu 24.04，美国出口 IP）执行的隔离只读实测快照，仅记录已验证的协议行为，不含任何凭据或 Cookie 值：
 
-当前恢复顺序：
+1. **输入状态与隔离条件**：
+   - 选取本机保存已满 18.5 小时的 `storage-state.json`，经 `relevantState()` 过滤无关站点后共 12 枚 Cookie（`sts.cuhk.edu.cn` 5 枚，含持久化 `MSISAuth` / `MSISAuth1`；`bb.cuhk.edu.cn` 7 枚短期会话 Cookie）。
+   - 通过 SSH 标准输入写入远端权限受限的临时目录 `/tmp/bb-verify`（目录 `0700`、文件 `0600`），使用一次性只读挂载的 `node:22-bookworm-slim` 非 root 容器执行只读请求；测试退出后立即删除 `/tmp/bb-verify` 并校验目录不存在，未修改 `/srv/ops`，也未提前创建 `/srv/data/blackboard`。
+2. **跨国 IP 纯 HTTP ADFS 静默恢复结论**：
+   - 原 18.5 小时前的 Blackboard 短期会话已自然过期（访问门户 `tabAction` 返回 `HTTP 302 -> /webapps/login/`）。
+   - 在内存副本中移除过期的 `bb.cuhk.edu.cn` `JSESSIONID` 与 `s_session_id`、保留 `sts.cuhk.edu.cn` SSO Cookie 后，按 `session.ts` 白名单逐跳执行纯 HTTP 恢复：从 BB 登录页提取 `sts.cuhk.edu.cn/adfs/oauth2/authorize` 字面量 -> ADFS 返回 `HTTP 302` 签发新 `MSISAuth` 并跳转 BB `authValidate/getCode` -> `defaultTab` -> `tabAction`（检测到同源 `action=logout`，二次校验 `authenticated: true`），全程未触发密码或 DUO MFA 交互。
+   - 恢复后的会话在 `vps-us` 上连续调用门户 `refreshAjaxModule` 课程列表、`My Grades` 页面与 `Calendar` JSON 接口均返回 `HTTP 200`，完整解析出当前账号下的 5 门课程、成绩项与日程事件。
+3. **双端并存验证**：
+   - `vps-us` 完成静默续期后，回到仍持有 18.5 小时前旧快照的 Windows 本机执行 `status` 与 `courses`，本机同样通过纯 HTTP ADFS 流程完成静默恢复（`outcome: "restored", method: "http"`），确认服务端与本机并存使用不会使另一端的学校 SSO 状态失效。
 
-1. 请求发现 BB 登录失效，取得跨进程 `login.lock`，重新读最新持久化状态。
-2. 如果别的进程已恢复，复用它的新状态。
-3. 必要时仅在内存副本移除 BB 的会话 Cookie，保留学校 SSO。
-4. 从实际 BB 登录页解析受限制的 `location.href` 字面量，进入 `sts.cuhk.edu.cn/adfs/oauth2/authorize`。
-5. 仅跟随允许的学校 OAuth、BB 回调及门户路径，验证真实登录标记。
-6. 保存新状态，原读取重试一次；新 Cookie 不被旧请求快照覆盖。
+## 4. 双模 MCP 工具架构与服务端契约
 
-这个恢复过程只用 HTTP。首次登录、SSO 本身失效或学校要求密码/MFA 时，需要用户交互。自动恢复不会填凭据或批准 MFA；人工验证失败后节流一分钟；没有定时保活。
+### 4.1 双模工具注册边界
 
-关键保护：Cookie 轮换写回、旧会话防覆盖、保留浏览器 localStorage/IndexedDB、过滤无关域、网络故障保留状态、严格跳转限制、避免日志输出 Cookie/code。不能为了服务器适配删掉这些保护。
+`src/mcp.ts` 根据 `options.mode`（缺省读取 `BB_RUNTIME_MODE === 'server' ? 'server' : 'local'`）装配工具：
 
-**整个程序还不是完全无浏览器**：交互登录及课程列表的 headless 回退仍依赖 Playwright 浏览器。服务端无需常驻浏览器是目标，需要实测 HTTP 课程读取覆盖率。
+- **12 个跨环境通用只读工具（双模均注册）**：`auth_status`、`list_courses`、`list_course_entries`、`list_announcements`、`get_announcement`、`list_resources`、`get_resource`、`read_file_content`、`list_todo`、`get_assignment`、`list_grades`、`list_calendar`。
+  - `server` 模式下，`auth_status` 剔除 `dataDirectory` 并返回面向 `push-session` 的状态说明；`list_resources` 与 `get_resource` 剔除 `localFile` 字段，避免暴露容器或宿主机文件系统路径。
+  - `read_file_content` 提取图片（`format: 'image'`）时，从 JSON 文本块中剥离 `base64` 字段并在同一响应中追加原生 MCP `{ type: 'image', data, mimeType }` 内容块，避免长 Base64 字符串占用文本上下文。
+  - 普通工具不附加重复的 `structuredContent`；仅本地宿主设置工具（`settings_read`、`settings_update`）按 `outputSchema` 规范返回 `structuredContent`。
+  - 早期兼容过渡工具 `finish_login` 与 CLI `finish-login` 已移除。
+- **10 个本地专属工具（仅 `local` 模式注册）**：`open_connection`（及 `ui://cuhksz-blackboard/connection-v1` 面板资源）、`settings_read`、`settings_update`、`begin_login`、`login_progress`、`configure_downloads`、`download_resource`、`download_course`、`download_all_courses`（默认 `only_available=true`）、`get_download_status`。
 
-## 5. 数据归属
+### 4.2 远程 OAuth 2.1、会话推送与健康检查契约
 
-当前默认数据目录为 `%LOCALAPPDATA%\CUHKSZBlackboardSync`；本机实际位置为 `C:\Users\27964\AppData\Local\CUHKSZBlackboardSync`。`BB_SYNC_HOME` 可以覆盖，Linux 未设置时回退到用户目录下的 `.local/share/CUHKSZBlackboardSync`。
+1. **客户端 OAuth 发现与动态注册兼容（ChatGPT / Claude / Alma）**：
+   - 同时挂载 `GET /.well-known/oauth-authorization-server`、`GET /.well-known/oauth-protected-resource/mcp` 与根路径 `GET /.well-known/oauth-protected-resource`（均带 CORS 响应头）；未授权 `POST /mcp` 返回 `HTTP 401` 及包含 `resource_metadata` 的 `WWW-Authenticate` 响应头。
+   - `POST /register` 显式设置 `clientSecretExpirySeconds: 0`（关闭 SDK 默认 30 天密钥过期），支持 `none`、`client_secret_post` 与 `client_secret_basic`。`redirect_uris` 允许 `https:` 地址以及主机名为 `127.0.0.1` 或 `localhost` 的环回 `http:` 地址（兼容通过本机 SSH 隧道 `http://127.0.0.1:23002` 回调的 Alma 客户端），拒绝非环回明文 `http:` 地址。
+2. **GitHub 上游双重身份白名单与加密持久化**：
+   - `GET /auth/callback` 仅在内存单次使用临时 GitHub Access Token 读取 `https://api.github.com/user`，同时校验数字 `id`（`ALLOWED_GITHUB_ID`，默认 `271051905`）与 `login`（`ALLOWED_GITHUB_LOGIN`，默认 `aice-chen`）。
+   - 客户端缺省未传 RFC 8707 `resource` 参数时，签发的 HS256 JWT 默认绑定 `aud: "<BASE_URL>/mcp"`。DCR 客户端表与刷新令牌（含 30 秒并发刷新宽限期）均经 `STORAGE_ENCRYPTION_SECRET` AES-256-GCM 加密落盘于 `${BB_SYNC_HOME}/oauth/`，容器重建后客户端无需重新授权。
+3. **无状态 `/mcp`、只读 `/health` 与受控会话推送**：
+   - `POST /mcp` 每次请求实例化独立无状态 `StreamableHTTPServerTransport({ sessionIdGenerator: undefined })`；`GET /mcp` 与 `DELETE /mcp` 返回 `HTTP 405`。
+   - `GET /health` 仅通过 `fs.access(R_OK | W_OK)` 检查运行数据目录可读写性，不执行磁盘写入，也不向学校服务器发起请求。可选定时任务（`HC_BB_SESSION_URL`）仅在 `healthy` 时上报正常、在 `reauth_required` 时上报 `/fail`，遇到学校网络抖动（`degraded_upstream`）保持静默以防误报。
+   - `POST /admin/session`（及 `GET /admin/session/status`）接受 `SESSION_PUSH_TOKEN`（常量时间 HMAC 比对）或有效 Owner OAuth Bearer JWT；新会话必须在隔离内存中通过学校实测验证（或 HTTP SSO 恢复验证）后才会加密替换现有 `storage-state.json`。
 
-| 数据 | 当前管理方式 |
-|---|---|
-| `config.json` | base URL、下载根目录、课程路径映射、浏览器 channel |
-| `storage-state.json` / `browser-profile/` | 敏感的学校会话及浏览器状态，不进入 Git |
-| `login.json` | 最近登录进度与最近一次恢复结果，不存历史数据库 |
-| `courses.json` / `catalogs/` | 课程和 Content 缓存，覆盖更新 |
-| `receipts/` | 资源 ID、目标文件、哈希、HTTP validators 等增量依据 |
-| `jobs/` | 最近 5 个结束任务及未结束任务；任务中带本机 PID |
-| `logs/` | 最近一次 worker/login 日志 |
-| `*.lock` | 同一实例的临时进程锁，正常结束释放 |
-| 用户课程目录 | 课件和 `.versions`，不放插件索引 JSON |
+## 5. 容器镜像与 `Server-ops` 部署衔接要点
 
-实际课件目录以用户 `config.json` 为准；不要因 README 示例重新配置。`receipts` 的键包含目标根目录及资源 ID，不能把一台机器的下载记录当成另一台已存在的文件。
+参照 2026-12-26 对 `Server-ops` 与 `blackboard.aicechen.date` 的核查记录（`blackboard.aicechen.date` DNS 已解析至 `vps-us` 公网地址），后续在 `Server-ops` 上线时遵循以下规范：
 
-服务器建议：一个实例使用 `/srv/data/blackboard/`，容器内设置 `BB_SYNC_HOME`；下载目录单独配置且限定在挂载范围；学校会话保存为服务用户可写的受限文件。OAuth 等静态密钥遵循 Server-ops 的 `/srv/secrets/<服务>.env`。动态 Cookie 文件的位置和权限需要在该服务运维文档中明确，不能误当普通缓存。
+1. **镜像构建与分发**：
+   - `Dockerfile` 使用固定摘要的 `node:22-bookworm-slim` 多阶段构建，仅将编译后的 `build/server/server.mjs` 复制入运行镜像，以 `10001:10001`（`mcp`）非 root 用户运行。
+   - 遵循 `Server-ops/scripts/deploy.sh` 只拉取远程镜像（不现场编译源码）的约定，通过 GitHub Actions 构建并推送 `ghcr.io/aice-chen/cuhksz-blackboard:v0.2.0`，在 `Server-ops` 的 `compose.yaml` 中固定 `版本@sha256:摘要`。因本代码仓为私有，首次发布后需在 GitHub Package 设置中将镜像包设为 Public（镜像内不含密钥或个人数据），或在服务器配置只读 `read:packages` 拉取凭据。
+2. **目录权限隔离与备份排除**：
+   - `deploy.sh` 每次执行会将 `/srv/data/blackboard` 顶层目录设为 `0755`。为确保加密会话与 OAuth 状态目录保持 `0700`（属主 `10001:10001`），`compose.yaml` 挂载 `/srv/data/blackboard:/data` 时应设置 `BB_SYNC_HOME=/data/state`，并将 `/srv/data/blackboard/state/ephemeral-cache` 列入 `Server-ops/scripts/backup-excludes.txt`。
+3. **分步门控（防每日体检误告警）**：
+   - `Server-ops/scripts/check.sh` 以 `[ -d "/srv/data/$svc" ]` 判定服务是否已正式启用。首次运行 `sudo /srv/ops/scripts/deploy.sh blackboard` 会在创建 `/srv/data/blackboard` 之前自动生成 `/srv/secrets/blackboard.env`（含随机生成的 `JWT_SIGNING_KEY`、`STORAGE_ENCRYPTION_SECRET`、`SESSION_PUSH_TOKEN`）并以 `exit 3` 提示填写 `GITHUB_CLIENT_ID` 与 `GITHUB_CLIENT_SECRET`。在用户填妥 GitHub OAuth 凭据前，切勿手动创建 `/srv/data/blackboard` 或执行 `deploy.sh --all`。
 
-Windows 与服务器共享格式，但分别维护配置、收据、任务与会话更新。不要自动同步整个数据目录。现有 JSON + 原子写入可以作为单实例起点；不计划多副本共享写入。
+## 6. `0.2.0` 验证记录
 
-## 6. VPS 观测与运维边界
-
-唯一运维依据：[Aice-Chen/Server-ops](https://github.com/Aice-Chen/Server-ops)。先读其最新 AGENTS.md、README、`runbooks/add-service.md` 和 `runbooks/update-service.md`。不要把下面的历史快照当成当前状态。
-
-2026-11-11 17:41（UTC+08:00）通过 `ssh vps-us` 只读检查：
-
-- Ubuntu 24.04；可用内存约 3.3 GiB，磁盘剩余约 49 GB，swap 未使用。
-- 唯一运行容器为 Caddy；健康域名返回 HTTP 200。
-- 存在两份当日备份快照；备份和体检 timer 均 enabled/active，首次自动触发安排在次日。
-- VPS 到 BB 根页、学校 SSO authorize 地址均返回 HTTP 200。这只证明连通性，不证明已登录。
-- 尚未传递本机 Cookie，也未验证美国 VPS 是否接受现有学校 SSO。
-- Syncthing 暂缓，业务 MCP 尚未上线。
-
-注意：GitHub 连接器曾对私有 Server-ops 返回 404，本机已登录的 `gh` 可读取。服务器密钥不能读出或打印。具体 SSH、DNS、备份及权限以 Server-ops 为准。
-
-已发现的运维改进点，尚未修改：
-
-- `deploy.sh --all` 会部署有 Compose 的暂缓服务，应定向部署，或另行增加启用清单。
-- 体检只检查容器运行状态；BB 需要区分服务存活、学校网络故障、需要重新登录，不能只凭 `/health` 200 宣称业务可用。
-
-## 7. 下一阶段建议顺序
-
-### A. 先验证登录可迁移性
-
-读取 Server-ops 当前规则，设计隔离的 VPS 验证方式。涉及学校 Cookie 的安全传输、目录写入与替换要明确执行范围，不能把本次源码交接视为已经完成或已经无条件授权的登录态迁移。用户在自己的浏览器完成需要的认证。
-
-验收：VPS 真实读取课程列表；BB 会话失效而 SSO 仍有效时，HTTP 恢复成功；需要人工验证时明确报告且保留可用状态。若跨 IP 会话被拒绝，记录实际响应并调整连接设计，不预先承诺无需交互。
-
-### B. 做边界明确的重构
-
-- 保留解析、读取、下载与 SSO 核心；维持一个项目。
-- 将 MCP 工具注册与 transport 启动分离，本地继续 stdio，服务器增加 Streamable HTTP。
-- 环境配置显式提供状态目录、允许的下载根、运行模式及浏览器能力，服务器端不接受任意主机路径写入。
-- 区分本地弹窗登录和服务器连接流程；服务器工具/面板不要返回“已打开本机窗口”等错误指引。
-- 将任务运行策略与 CLI 入口解耦，补齐容器 SIGTERM、重启后任务状态、临时文件和锁的恢复。现有 PID 锁在容器 PID 重用/重启情形未验证；当前锁还不足以支持多实例共享写入。
-- 日志适配容器标准输出，继续避免凭据日志；保持本地日志与数据兼容。
-- 增加 Windows/Linux 验证及相关回归。无需把所有文件一次性搬进复杂分层目录。
-
-### C. 补齐对外服务与部署
-
-- 预期子域名可用 `blackboard.aicechen.date`，最终以 Server-ops 配置为准。
-- Agent 到 MCP 使用符合 MCP 的 OAuth，按 Server-ops 规则仅允许 GitHub 用户 `Aice-Chen`；它与学校 SSO 是两套认证。
-- 认证方案需验证目标客户端兼容性，不把普通网页登录代理或 GitHub Token 直接当作完整 MCP OAuth。
-- 本仓库提供容器构建与版本化镜像；Server-ops 提交 Compose、Caddy、配置模板、数据/备份说明、验收步骤。
-- 镜像固定版本；内存限额按实测设置，批量任务限制 CPU；仅 Caddy 对外发布服务端口。
-- 先单实例部署，完成未授权拒绝、授权读取、服务重启、会话恢复、本地回归和备份范围验收。
-- 定时运行、服务器下载目录、与 Windows 同步材料属于后续明确选择，不自行安装同步服务。
-
-## 8. 验证记录
-
-### 交接时的验证（2026-11-11）
-
-在 Windows 本机完成：
-
-| 命令 | 结果 |
-|---|---|
-| `npm run check` | 通过 |
-| `npm test` | 23 项通过，0 失败，0 跳过 |
-| `npm run build` | 通过，生成 0.1.8 插件 |
-| `node scripts/smoke-connection.mjs` | 通过：设置、UI 资源及连接工具，版本 0.1.8 |
-
-本次没有使用学校真实登录态运行实站 smoke；没有执行服务器适配或部署。提交范围只含源码、依赖锁文件、测试、插件配置和文档。
-
-### 之前的实站验证（0.1.8 开发阶段）
-
-历史记录：5 门课程的菜单、Content、To Do、作业详情和公告读取通过；HTTP SSO 恢复及新请求上下文复用通过。该结果不是当前学校登录状态的保证，本次交接不重复触发学校登录或下载。
-
-### 接手后复现
+在本机隔离环境（临时 `BB_SYNC_HOME`，未触碰 `%LOCALAPPDATA%\CUHKSZBlackboardSync` 用户真实数据）下执行并通过以下全部验证：
 
 ```powershell
-npm ci
 npm run check
 npm test
 npm run build
 node scripts/smoke-connection.mjs
 ```
 
-`smoke-connection.mjs` 使用隔离临时目录，验证 MCP 面板、设置和未连接状态，不需要学校账号。其他实站脚本的前提和副作用见 README；先看脚本再运行。
-
-构建产物、依赖和运行数据都不在仓库中；克隆后要先 `npm ci`、`npm run build` 才能安装插件。当前没有 Linux 验证或 CI 结果，不声称已支持生产服务器。
-
-## 9. 给 Claude 的首条任务
-
-> 阅读 AGENTS.md、README.md 和 HANDOFF.md，并读取 Aice-Chen/Server-ops 的当前规则。以现有 0.1.8 为兼容基线，先核对测试和最小的 Windows/VPS 适配方案，说明数据目录、登录、任务生命周期和 MCP 入口的改动。保留已有资源 ID、下载记录和本地功能。先安排 VPS 上的 SSO 恢复与课程读取验证，再实施适配；涉及凭据迁移、服务器写入和上线时遵守 Server-ops 的授权与部署流程。不要在此阶段创建定时任务或部署 Syncthing。
+| 验证项 | 覆盖内容与结果 |
+|---|---|
+| `npm run check` | TypeScript 全仓严格类型检查通过 |
+| `npm test` | 55 项通过，0 失败，0 跳过（覆盖原生 HTTP CookieJar、加密存储与复合锁、多格式文件解析与 ZipBomb/XXE 防护、成绩/日历/远程文件通道、OAuth 2.1 DCR/PKCE/白名单/重启保持、双模 MCP 12/22 工具暴露边界、宿主机路径剥离、PNG 多模态 `image` 块与独立 `build/server/server.mjs` HTTP `/mcp` 端到端调用） |
+| `npm run build` | 成功构建 `plugins/cuhksz-blackboard/dist/` 本地自包含插件与 `build/server/server.mjs` 轻量服务端包 |
+| `node scripts/smoke-connection.mjs` | 离线 stdio MCP 面板、设置扩展与连接状态工具验证通过，服务端版本号 `0.2.0` |

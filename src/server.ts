@@ -5,7 +5,6 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
-import { z } from 'zod/v3';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -43,9 +42,7 @@ import {
   verifySession,
 } from './session.js';
 import { authStatus } from './auth.js';
-import { listCourses, listResources, getResource } from './api.js';
-import { listCourseEntries, listTodo, getAssignment } from './course-readers.js';
-import { listAnnouncements, getAnnouncement } from './announcements.js';
+import { createMcpServer as createUnifiedMcpServer } from './mcp.js';
 import { abortAllInProcessJobs, waitForInProcessJobs } from './jobs.js';
 import { errorMessage } from './errors.js';
 import type { AuthHealthState, SessionState, StoredCookie, StoredOrigin } from './types.js';
@@ -90,111 +87,6 @@ export interface RunningHttpServer {
   baseUrl: string;
   oauthProvider: OwnerGitHubOAuthProvider;
   close: () => Promise<void>;
-}
-
-function createDefaultReadOnlyMcpServer(): McpServer {
-  const server = new McpServer({ name: 'cuhksz-blackboard', version: '0.1.8' });
-
-  function tool(
-    name: string,
-    description: string,
-    schema: z.ZodRawShape,
-    action: (args: any) => Promise<any>,
-  ) {
-    server.registerTool(
-      name,
-      {
-        description,
-        inputSchema: schema,
-        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-      },
-      async (args: any) => {
-        try {
-          const value = await action(args);
-          return {
-            content: [{ type: 'text' as const, text: JSON.stringify(value) }],
-            structuredContent: value,
-          };
-        } catch (error) {
-          return {
-            isError: true,
-            content: [{ type: 'text' as const, text: errorMessage(error) }],
-          };
-        }
-      },
-    );
-  }
-
-  tool(
-    'auth_status',
-    '检查 CUHKSZ Blackboard 会话；过期时复用已保存的学校 SSO 状态通过 HTTP 自动恢复。',
-    {},
-    () => authStatus(),
-  );
-  tool(
-    'list_courses',
-    '列出当前账号可访问的 CUHKSZ Blackboard 课程。',
-    { refresh: z.boolean().default(true) },
-    a => listCourses(a.refresh),
-  );
-  tool(
-    'list_course_entries',
-    '实时读取课程原生菜单和首页模块。',
-    { course_id: z.string() },
-    a => listCourseEntries(a.course_id),
-  );
-  tool(
-    'list_announcements',
-    '实时查看某门课或全部课程公告摘要。',
-    {
-      course_id: z.string().optional(),
-      offset: z.number().int().min(0).default(0),
-      limit: z.number().int().min(1).max(200).default(50),
-    },
-    a => listAnnouncements(a.course_id, a.offset, a.limit),
-  );
-  tool(
-    'get_announcement',
-    '读取指定课程公告完整正文、发布者、时间及附件/链接。',
-    { course_id: z.string(), announcement_id: z.string() },
-    a => getAnnouncement(a.course_id, a.announcement_id),
-  );
-  tool(
-    'list_resources',
-    '递归扫描课程 Content，不含通知。',
-    {
-      course_id: z.string(),
-      refresh: z.boolean().default(true),
-      parent_id: z.string().optional(),
-      offset: z.number().int().min(0).default(0),
-      limit: z.number().int().min(1).max(200).default(100),
-    },
-    a => listResources(a.course_id, a.refresh, a.parent_id, a.offset, a.limit),
-  );
-  tool(
-    'get_resource',
-    '读取 Content 条目的完整文字、直属子项和原生对象引用。',
-    {
-      course_id: z.string(),
-      resource_id: z.string(),
-      refresh: z.boolean().default(true),
-    },
-    a => getResource(a.course_id, a.resource_id, a.refresh),
-  );
-  tool(
-    'list_todo',
-    '实时读取一门课或全部课程的原生 To Do DUE/OVERDUE 事件及对象引用。',
-    { course_id: z.string().optional() },
-    a => listTodo(a.course_id),
-  );
-  tool(
-    'get_assignment',
-    '只读作业查看页：说明全文、系统截止时间、原生字段、附件、当前可见提交记录。',
-    { course_id: z.string(), assignment_id: z.string() },
-    a => getAssignment(a.course_id, a.assignment_id),
-  );
-
-  return server;
 }
 
 export function buildAllowedHosts(baseUrl: string, extraHosts?: readonly string[]): string[] {
@@ -430,7 +322,8 @@ export function createHttpApp(options: HttpServerAppOptions = {}) {
   const resourceServerUrl = oauthProvider.mcpResourceUrl;
   const host = options.host ?? process.env.HOST ?? DEFAULT_SERVER_HOST;
   const allowedHosts = buildAllowedHosts(baseUrl, options.allowedHosts);
-  const createMcpServer = options.createMcpServer ?? createDefaultReadOnlyMcpServer;
+  const createMcpServer =
+    options.createMcpServer ?? (() => createUnifiedMcpServer({ mode: 'server' }));
   const maxSessionPayloadBytes =
     options.maxSessionPayloadBytes ?? DEFAULT_MAX_SESSION_PAYLOAD_BYTES;
 
